@@ -3,7 +3,7 @@
 
 /* ================= state & storage ================= */
 const DB_KEY = 'runstrong.db';
-const SCHEMA_VERSION = 37;
+const SCHEMA_VERSION = 38;
 /* Equipment tags an exercise can carry (see EXERCISES[x].equip in program.js).
    Settings toggles default every one of these ON, so a fresh install and every
    existing user see identical swap suggestions until they actually mark
@@ -349,6 +349,15 @@ const MIGRATIONS = {
      progression ladder (see CONDITIONING in program.js). Calendar rebuilt;
      the cardio and run logs are keyed by date and untouched. */
   36: (s) => { s.program = buildProgram(); s.schemaVersion = 37; return s; },
+  /* 37 → 38: Pull moves to Wednesday and the rest day to Thursday, from the
+     week of 26 Oct (PULL_WEDNESDAY_FROM in program.js). Calendar rebuilt;
+     earlier weeks keep the order they were lived in. Swaps from today on were
+     made against the old order, so they go — as in 35 → 36. */
+  37: (s) => {
+    s.program = buildProgram();
+    for (const d of Object.keys(s.planOverrides || {})) if (d >= '2026-10-28') delete s.planOverrides[d];
+    s.schemaVersion = 38; return s;
+  },
 };
 
 function migrate(s) {
@@ -402,7 +411,7 @@ save(); // persist immediately so migrations and first-visit program generation 
 
 /* ================= helpers ================= */
 const $ = sel => document.querySelector(sel);
-const APP_VERSION = 'v79';   // keep in step with the sw.js CACHE bump each deploy
+const APP_VERSION = 'v80';   // keep in step with the sw.js CACHE bump each deploy
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 function toast(msg, ms) {
   let el = document.getElementById('toast');
@@ -1614,7 +1623,7 @@ function offerRecoveryMode() {
   m.innerHTML = `<div class="sheet"><h2>The block is done. 🏁</h2>
     <p class="dim" style="line-height:1.6;margin-bottom:10px">Six weeks, one race. What's next is already on your Plan:</p>
     <div class="wksum-li">• <b>One continuous block</b> — ${esc(fmtDate(HYPER_START))} to ${esc(fmtDate(blockEnd))}. Five lifts a week (Upper · Push, Lower A, Upper · Pull, Lower B, Upper + Arms), a rest day with optional easy cardio and mobility, and one interval session, in four-week mesocycles of three loading weeks and a deload.</div>
-    <div class="wksum-li">• <b>A new Sunday every week</b> — Wednesday is the rest day, with an optional easy spin or walk (${CARDIO_HR.easy[0]}–${CARDIO_HR.easy[1]} bpm) between the two leg days, and no running. Sunday is the week's one interval session, two days from each leg day, on a different machine or format each week — air bike, rower, spin bike, the odd treadmill run, relays and a dead-ball circuit — growing about 10% a loading week. Reps lengthen each block (1, 2, then 4 min); once the 45 minutes are full, the rests shorten and then you aim for a little more output than last time on that machine.</div>
+    <div class="wksum-li">• <b>A new Sunday every week</b> — Thursday is the rest day, with an optional easy spin or walk (${CARDIO_HR.easy[0]}–${CARDIO_HR.easy[1]} bpm) between the two leg days, and no running. Sunday is the week's one interval session, two days from each leg day, on a different machine or format each week — air bike, rower, spin bike, the odd treadmill run, relays and a dead-ball circuit — growing about 10% a loading week. Reps lengthen each block (1, 2, then 4 min); once the 45 minutes are full, the rests shorten and then you aim for a little more output than last time on that machine.</div>
     <div class="wksum-li dim">The February 10 km sits inside it as one lighter week rather than a running block.</div>
     <button class="btn primary big" onclick="closeModal();go('schedule')" style="margin-top:12px">See the plan</button>
     <button class="linkbtn" onclick="if(confirm('Switch to 3 flexible workouts a week with no calendar? You can come back to the plan from Settings.'))startMaintenance('balanced')">Prefer 3 flexible workouts and no calendar?</button>
@@ -3564,7 +3573,7 @@ function buildWeeklySummary(monday) {
     'Recovery week': 'walk, eat, sleep — the race is still in your legs',
     'Hypertrophy — block 1 deload': 'sets halved, loads kept — fatigue out, then block 2',
     'Hypertrophy — block 2 deload': 'sets halved, loads kept — last deload before running comes back',
-    'Hypertrophy': '3 upper days, 2 leg days, a Wednesday rest day and Sunday intervals — loads creep up each week',
+    'Hypertrophy': '3 upper days, 2 leg days, a Thursday rest day and Sunday intervals — loads creep up each week',
     'Transition': 'three lifts, three easy runs — the body relearns running before the build asks anything of it',
     'Base': 'three runs a week again, strides and hills — the aerobic base before the hard work; lifting just holds',
     'Build — strength maintenance': 'tempo and intervals arrive; three short lifts a week hold what the block built',

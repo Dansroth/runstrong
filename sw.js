@@ -1,5 +1,5 @@
 /* RunStrong service worker — cache-first, fully offline after first load */
-const CACHE = 'runstrong-v79';
+const CACHE = 'runstrong-v80';
 const ASSETS = [
   './',
   './index.html',

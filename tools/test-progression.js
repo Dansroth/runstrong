@@ -335,14 +335,16 @@ group('off-season calendar: the hypertrophy block starts the day after the race,
     const mob = w.days.filter(d => d.kind === 'mobility' || d.mobility).length;
     eq(`week ${w.num} (${w.phase}): 5 lifts`, lifts, 5);
     eq(`week ${w.num}: no runs left`, runs, 0);
-    eq(`week ${w.num}: Wednesday is easy cardio + mobility`, `${w.days[2].kind}/${w.days[2].cardio && w.days[2].cardio.type}/${!!w.days[2].mobility}`, 'cardio/easy/true');
+    /* v80: the rest day moved from Wednesday to Thursday from 26 Oct 2026. */
+    const rd = w.monday < P.PULL_WEDNESDAY_FROM ? 2 : 3;
+    eq(`week ${w.num}: the rest day is easy cardio + mobility`, `${w.days[rd].kind}/${w.days[rd].cardio && w.days[rd].cardio.type}/${!!w.days[rd].mobility}`, 'cardio/easy/true');
     eq(`week ${w.num}: Sunday is the interval session`, `${w.days[6].kind}/${w.days[6].cardio && w.days[6].cardio.type}`, 'cardio/hiit');
     eq(`week ${w.num}: exactly one mobility session`, mob, 1);
     /* v65: Arms & Core moved to Saturday and Sunday became a run of its own,
        which leaves the week with no rest day. Asserted rather than assumed,
        because it was the reverse two commits ago and the rest day was the
        whole point of that change — if it comes back, this is where it shows. */
-    eq(`week ${w.num}: lifts sit Mon/Tue/Thu/Fri/Sat`, w.days.map((d, i) => d.kind === 'lift' ? i : null).filter(i => i !== null).join(','), '0,1,3,4,5');
+    eq(`week ${w.num}: lifts sit Mon/Tue/${rd === 2 ? 'Thu' : 'Wed'}/Fri/Sat`, w.days.map((d, i) => d.kind === 'lift' ? i : null).filter(i => i !== null).join(','), rd === 2 ? '0,1,3,4,5' : '0,1,2,4,5');
     /* v70: Saturday is the short Arms & Core session in a loading week and
        the benchmark in a deload week. Asserted as a function of the week
        rather than loosened to "either of two templates", so a benchmark
@@ -564,7 +566,13 @@ group('one continuous block: the same split for thirty weeks, race week aside');
   ok('…and two cardio days, no runs', normal.every(w => w.days.filter(d => d.kind === 'cardio').length === 2 && !w.days.some(d => d.kind === 'run')));
   ok('…and one mobility session', normal.every(w => w.days.filter(d => d.kind === 'mobility' || d.mobility).length === 1));
   ok('…and exactly two leg days, Tuesday and Friday (v77)', normal.every(w => w.days.map((d, i) => d.kind === 'lift' && isLowerTpl(d.tpl) ? i : null).filter(i => i !== null).join(',') === '1,4'));
-  ok('…and one rest day, Wednesday, whose cardio is optional', normal.every(w => w.days[2].optional === true && w.days.filter(d => d.kind === 'rest' || d.optional).length === 1));
+  const restIdx = w => w.monday < P.PULL_WEDNESDAY_FROM ? 2 : 3;
+  ok('…and one rest day, whose cardio is optional', normal.every(w => w.days[restIdx(w)].optional === true && w.days.filter(d => d.kind === 'rest' || d.optional).length === 1));
+  /* v80, on request: Pull on Wednesday and the rest day on Thursday from the
+     week of 26 Oct 2026. Weeks already lived keep the order they were lived in. */
+  ok('before 26 Oct: Wednesday rest, Thursday Pull', normal.filter(w => w.monday < P.PULL_WEDNESDAY_FROM).every(w => w.days[2].optional && w.days[3].tpl === 'hypPull'));
+  ok('from 26 Oct: Wednesday Pull, Thursday rest', normal.filter(w => w.monday >= P.PULL_WEDNESDAY_FROM).every(w => w.days[2].tpl === 'hypPull' && w.days[3].optional));
+  eq('the switch lands on Wed 28 Oct 2026', block.find(w => w.monday === '2026-10-26').days[2].tpl, 'hypPull');
 
   // mesocycle rhythm holds the whole way: three loading weeks, then a deload
   const keys = Array.from({ length: BLOCK_WEEKS }, (_, i) => phaseKeyFromLabel(blockPhaseLabel(i + 1)));
@@ -1583,7 +1591,7 @@ group('conditioning: easy Wednesday, a new Sunday every week that gets harder ev
   eq('the plan covers every block week', SUNDAY_PLAN.length, block.length);
 
   block.forEach((w, i) => {
-    const n = i + 1, wed = w.days[2], sun = w.days[6];
+    const n = i + 1, wed = w.days[w.monday < P.PULL_WEDNESDAY_FROM ? 2 : 3], sun = w.days[6];
     const deload = /deload/i.test(w.phase);
     eq(`block week ${n}: deload label and the ladder's deload agree`, SUNDAY_PLAN[i].step === 'deload', deload);
     eq(`block week ${n}: deload rhythm matches the lifting deload`, isDeload(n), deload);

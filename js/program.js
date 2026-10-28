@@ -2110,17 +2110,19 @@ function cardioPlan(type, n) {
   };
 }
 const HYPER_WEEK = {
-  /* v77: upper / lower / rest / upper / lower / upper + arms / intervals.
+  /* v80: upper / lower / upper / rest / lower / upper + arms / intervals.
      The two leg days are three days apart and never back to back; Sunday's
      intervals sit two days from each (48 h — separation of 24 h or more
-     leaves little interference [H11]); Wednesday is the week's rest day,
-     with an optional easy spin. See the TWO LEG DAYS note in TEMPLATES. */
+     leaves little interference [H11]); Thursday is the week's rest day,
+     with an optional easy spin. v77–v79 had the rest day on Wednesday and
+     Pull on Thursday; swapped on request from the week of 26 Oct 2026
+     (PULL_WEDNESDAY_FROM). See the TWO LEG DAYS note in TEMPLATES. */
   0: { kind: 'lift', tpl: 'hypPush' },
   1: { kind: 'lift', tpl: 'hypLowerQ' },
-  /* Wednesday: rest, with an optional easy spin and the week's mobility.
+  2: { kind: 'lift', tpl: 'hypPull' },
+  /* Thursday: rest, with an optional easy spin and the week's mobility.
      Built by cardioPlan() each week — see the CONDITIONING header. */
-  2: cardioPlan('easy', 1),
-  3: { kind: 'lift', tpl: 'hypPull' },
+  3: cardioPlan('easy', 1),
   4: { kind: 'lift', tpl: 'hypLowerH' },
   5: { kind: 'lift', tpl: 'hypUpperArms' },
   6: cardioPlan('hiit', 1),
@@ -2162,6 +2164,7 @@ const HYPER_WEEK = {
    press, a pull and the trunk at a fixed load, so there is always a
    measurement four weeks out.
    ===================================================================== */
+const PULL_WEDNESDAY_FROM = '2026-10-26';  // v80: first week with Pull on Wednesday, rest on Thursday
 const BLOCK_WEEKS = 30;                 // 21 Sep 2026 → Sun 18 Apr 2027
 function blockPhaseLabel(weekN) {
   const block = Math.floor((weekN - 1) / HYPER_MESO_WEEKS) + 1;
@@ -2208,7 +2211,10 @@ function buildOffseason(raceISO, raceKey) {
     /* The cardio days change every week (machine, reps, deload), so they
        come from cardioPlan() rather than the fixed layout. Race week keeps
        its own days. */
-    const layout = isRaceWeek ? base : Object.assign({}, base, { 2: cardioPlan('easy', n), 6: cardioPlan('hiit', n) });
+    let layout = isRaceWeek ? base : Object.assign({}, base, { 3: cardioPlan('easy', n), 6: cardioPlan('hiit', n) });
+    /* Weeks before v80 keep Wednesday rest / Thursday Pull — the order they
+       were lived in, so history and adherence read as they happened. */
+    if (!isRaceWeek && monday < PULL_WEDNESDAY_FROM) layout = Object.assign({}, layout, { 2: layout[3], 3: layout[2] });
     weeks.push({
       phase: isRaceWeek ? 'Race week — 10 km, and a lighter week' : blockPhaseLabel(n),
       monday,
@@ -3099,7 +3105,7 @@ if (typeof module !== 'undefined' && module.exports) {
     stretchRoutine, stretchDur, STRETCH_ESSENTIALS, TRAINED_SHARE,
     STRETCH_AREAS, areaStretchRoutine, AREA_TARGET_SECS, sorePattern, volumeShiftNote,
     warmupPlan, e1rm, buildProgram, buildRaceBlock, buildOffseason, PLATE_SET, platesPerSide,
-    HYPER_START, HYPER_WEEK, hyperPhaseLabel, mesoAnchor, rampAnchor, DAY_OVERRIDES,
+    HYPER_START, HYPER_WEEK, PULL_WEDNESDAY_FROM, hyperPhaseLabel, mesoAnchor, rampAnchor, DAY_OVERRIDES,
     BLOCK_WEEKS, blockPhaseLabel, raceWeekLayout,
     setsByMuscle, tonnageByMuscle, plannedSetsByMuscle, PRIORITY_MUSCLES,
     weightSeries, daysSinceWeight, WEIGHT_AVG_OVER, streakCount, longestStreakCount, hardSetShare, HARD_SET_RPE, readinessMean, parseRunScreenshot,
