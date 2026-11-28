@@ -1,7 +1,7 @@
 {
-  "name": "RunStrong — Half-Marathon Strength",
+  "name": "RunStrong",
   "short_name": "RunStrong",
-  "description": "Strength training support for half-marathon prep. Offline, private, on-device.",
+  "description": "A physique programme built around your joints, your sleep and your week. Offline, private, on-device.",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",

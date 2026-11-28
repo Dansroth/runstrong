@@ -684,3 +684,101 @@ body.has-tabbar .modal .sheet { margin-bottom: calc(60px + env(safe-area-inset-b
 
 /* ---- v71: the missed-session offer ---- */
 .card.rescue { box-shadow: inset 3px 0 0 var(--warning); padding-left: calc(var(--s-4) + var(--s-1)); border-color: var(--border); }
+
+/* =====================================================================
+   v81 — the physique programme
+   Everything here is built from the existing tokens. No new colours, no
+   new type sizes, nothing off the 4px grid.
+   ===================================================================== */
+/* A scale whose buttons carry words ("Under 5 h", "Painful") rather than a
+   digit: label-size type and room to wrap, same tap height. */
+.scale.words { flex-wrap: nowrap; }
+.scale.words button { font-size: var(--t-label); line-height: 1.2; font-weight: var(--fw-head); padding: var(--s-3) var(--s-1); }
+.ready-q > div:first-child { color: var(--text); }
+/* The check-in, once done: one quiet line above today's session. */
+.ci-line { font-size: var(--t-label); line-height: var(--lh-label); color: var(--text); padding: var(--s-3) var(--s-1); min-height: var(--tap); display: block; cursor: pointer; }
+.card.checkin { box-shadow: inset 3px 0 0 var(--info); padding-left: calc(var(--s-4) + var(--s-1)); cursor: pointer; }
+.card.checkin .card-kicker { color: var(--info); }
+.ci-watch { margin: 0 0 var(--s-5); font-size: var(--t-label); }
+.ci-watch summary { color: var(--text-2); min-height: var(--tap); display: flex; align-items: center; cursor: pointer; }
+.ci-watch-row { display: flex; gap: var(--s-3); }
+.ci-watch-row label { flex: 1; font-size: var(--t-micro); color: var(--text-2); font-weight: var(--fw-micro); text-transform: uppercase; letter-spacing: .06em; }
+.ci-watch-row .notefield { margin-top: var(--s-2); }
+.guide-plan { margin-top: var(--s-3); padding-top: var(--s-3); border-top: 1px solid var(--border); font-weight: var(--fw-head); font-size: var(--t-label); line-height: var(--lh-label); }
+/* Two buttons side by side inside a card. */
+.btnrow { display: flex; gap: var(--s-3); }
+.btnrow .btn { flex: 1; }
+.card.reset .card-kicker { color: var(--text-2); }
+/* This week: three rows, each a label, a measure and a number. */
+.wrow { display: flex; align-items: center; gap: var(--s-3); min-height: 32px; font-size: var(--t-label); line-height: var(--lh-label); }
+.wrow b { min-width: 56px; font-weight: var(--fw-head); }
+.wrow .volbar { flex: 1; display: block; height: 6px; border-radius: var(--r-full); background: var(--surface-2); overflow: hidden; }
+.wrow .volbar i { display: block; height: 100%; border-radius: var(--r-full); background: var(--accent); }
+.wdots { flex: 1; display: flex; gap: var(--s-2); }
+.wdot { width: 28px; height: 28px; border-radius: var(--r-full); display: inline-flex; align-items: center; justify-content: center; font-size: var(--t-micro); font-weight: var(--fw-micro); color: var(--text-2); background: var(--surface-2); border: 1px solid var(--border); }
+.wdot.on { background: var(--accent-fill); border-color: var(--accent); color: var(--text); }
+.wdot.now { border-color: var(--accent); color: var(--accent); }
+.wdot.miss { opacity: .45; }
+.card.week .mini { margin-top: var(--s-3); }
+/* In-session lines: the superset partner, the stand-in note, the last-set technique. */
+.ss-line { margin-top: var(--s-2); font-size: var(--t-label); line-height: var(--lh-label); color: var(--text-2); }
+.ss-line b { color: var(--text); }
+.tech-line { background: var(--accent-wash); border: 1px solid var(--accent-fill); border-radius: var(--r-md); padding: var(--s-3) var(--s-4); margin-bottom: var(--s-4); font-size: var(--t-label); line-height: var(--lh-label); }
+.curset-head .dim { font-weight: var(--fw-body); }
+.ss-tag { display: inline-flex; align-items: center; justify-content: center; min-width: 20px; height: 20px; padding: 0 var(--s-1); border-radius: var(--r-sm); background: var(--accent-wash); border: 1px solid var(--accent-fill); color: var(--accent); font-size: var(--t-micro); font-weight: var(--fw-micro); margin-right: var(--s-1); }
+/* A pick the joint status rules out: visible, explained, not tappable. */
+.pickchip.off { opacity: .5; border-style: dashed; cursor: default; display: flex; align-items: center; }
+/* Roadmap */
+.blk { background: var(--surface); border: 1px solid var(--border); border-radius: var(--r-lg); padding: var(--s-4); margin-bottom: var(--s-3); }
+.blk.cur { box-shadow: inset 3px 0 0 var(--accent); padding-left: calc(var(--s-4) + var(--s-1)); }
+.blk.past { opacity: .6; }
+.blk-k { font-size: var(--t-micro); line-height: var(--lh-micro); text-transform: uppercase; letter-spacing: .09em; color: var(--text-2); font-weight: var(--fw-micro); }
+.blk.cur .blk-k { color: var(--accent); }
+.blk-t { font-size: var(--t-head); line-height: var(--lh-head); font-weight: var(--fw-head); margin-top: var(--s-1); }
+.blk-s { font-size: var(--t-label); line-height: var(--lh-label); color: var(--text-2); margin-top: var(--s-2); }
+.arc { display: flex; gap: var(--s-2); margin-top: var(--s-3); }
+.arc span { flex: 1; text-align: center; font-size: var(--t-micro); line-height: var(--lh-micro); font-weight: var(--fw-micro); padding: var(--s-2) 0; border-radius: var(--r-sm); background: var(--surface-2); border: 1px solid var(--border); color: var(--text-2); }
+.arc span.on { background: var(--accent-fill); border-color: var(--accent); color: var(--text); }
+.arc span.was { color: var(--text); }
+/* Settings: a three-way status per joint. */
+.seg { display: flex; gap: var(--s-2); margin-top: var(--s-2); }
+.seg button { flex: 1; min-height: var(--tap); border-radius: var(--r-md); background: var(--surface-2); border: 1px solid var(--border-i); font-size: var(--t-label); font-weight: var(--fw-head); color: var(--text); }
+.seg button.sel { background: var(--accent-fill); border-color: var(--accent); }
+.seg button.sel.warn { background: var(--warning-fill); border-color: var(--warning); }
+/* Progress: the weekly target band behind a sets bar, and the 14-day strips. */
+.sumrow .volbar.band { position: relative; height: 8px; }
+.sumrow .volbar.band em { position: absolute; top: 0; bottom: 0; background: var(--accent-wash); border-left: 1px solid var(--accent-fill); border-right: 1px solid var(--accent-fill); }
+.sumrow .volbar.band i { position: relative; }
+.hrow { display: flex; align-items: center; gap: var(--s-3); min-height: 28px; font-size: var(--t-label); }
+.hrow b { min-width: 72px; font-weight: var(--fw-label); color: var(--text-2); text-transform: capitalize; }
+.hcells { flex: 1; display: grid; grid-template-columns: repeat(14, 1fr); gap: 3px; }
+.hc { display: block; height: 16px; border-radius: 3px; background: var(--surface-2); border: 1px solid var(--border); }
+.hc.none { opacity: .5; }
+.hc.l0 { background: var(--accent-fill); border-color: var(--accent); }
+.hc.l1 { background: var(--accent-wash); border-color: var(--accent-fill); }
+.hc.l2 { background: var(--warning-fill); border-color: var(--warning); }
+.hc.l3 { background: var(--danger-fill); border-color: var(--danger); }
+
+/* A chart inside a card (v81). The card is already the surface, so the chart
+   drops its own background, border and side padding and tightens its gaps.
+   Ten weekly columns then fit a 360 px phone; before this the tonnage chart
+   was 40 px wider than its card and the whole Progress page scrolled
+   sideways. min-width:0 lets a column shrink below its label if it must. */
+.card .volchart { background: none; border: 0; padding: var(--s-2) 0 0; gap: var(--s-1); }
+.volcol { min-width: 0; }
+
+/* The hidden attribute means hidden (v81). A class that sets display — as
+   .linkbtn does — outranks the browser's own [hidden] rule, so "Do every set
+   anyway" showed on the start sheet on days when no set had been taken off,
+   and the old sheet's skip link showed before there was a warm-up to skip. */
+[hidden] { display: none !important; }
+/* Strength goals (v81): a thin bar under each goal row. */
+.goalbar { grid-column: 1 / -1; height: 6px; border-radius: 3px; background: var(--border); overflow: hidden; }
+.goalbar > i { display: block; height: 100%; background: var(--accent); border-radius: 3px; }
+/* Protein & steps (v81) */
+.fuel-row { display: flex; align-items: center; justify-content: space-between; gap: var(--s-3); padding: var(--s-2) 0; min-height: var(--tap); border-bottom: 1px solid var(--border); }
+.fuel-row:last-of-type { border-bottom: none; }
+.fuel-btns { display: flex; gap: var(--s-2); flex-shrink: 0; }
+.fdots { display: flex; gap: 6px; margin-top: 6px; flex-wrap: wrap; }
+.fdot { width: 14px; height: 14px; border-radius: 50%; border: 2px solid var(--border); }
+.fdot.on { background: var(--accent); border-color: var(--accent); }

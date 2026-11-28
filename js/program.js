@@ -1450,9 +1450,13 @@ function hyperExId(pool, startISO, todayISO, blockWeeks, picks, poolName) {
    TEMPLATES entry has. Templates with no ROTATE sentinel pass through
    unchanged (mesoStartISO is simply unused), so this is safe to call for
    every tplId, not just hypertrophy ones — see buildSession() in app.js. */
-function materializeTemplate(tplId, dateISO, mesoStartISO, picks) {
+function materializeTemplate(tplId, dateISO, mesoStartISO, picks, ext) {
   const tpl = TEMPLATES[tplId];
   if (!tpl) return null;
+  /* v81: the physique programme resolves its own slots — injury status,
+     block theme, its own picks. `ext` carries what the legacy four
+     arguments never needed; every older caller simply omits it. */
+  if (tpl.phys) return materializePhys(tplId, dateISO || PHYS_START, ext && ext.physPicks, ext);
   // Block volume periodisation lives here so the day preview, the warm-up
   // (plannedLoads) and the session itself all agree: +1 set on the first two
   // lifts in week 2, the first four in week 3, everything halved in the
@@ -1541,7 +1545,7 @@ function fitToMinutes(tpl, mins) {
   if (!tpl) return tpl;
   /* Always the same shape, capped or not. An early return of the bare
      template would hand callers an object with no `dropped` to read. */
-  const whole = { title: tpl.title, est: tpl.est, items: tpl.items, style: tpl.style || null, dropped: [], trimmed: [], capMins: null, fullEst: tpl.est };
+  const whole = { title: tpl.title, est: tpl.est, items: tpl.items, style: tpl.style || null, dropped: [], trimmed: [], capMins: null, fullEst: tpl.est, phys: tpl.phys || null };
   if (!mins || !tpl.items.length || mins >= tpl.est) return whole;
   const nameOf = id => (EXERCISES[id] ? EXERCISES[id].name : id);
   const raw = tpl.items.map(([id, sets]) => itemSecs(id, sets));
@@ -1580,10 +1584,12 @@ function fitToMinutes(tpl, mins) {
   const items = [], trimmed = [], dropped = [];
   tpl.items.forEach(([exId, full, reps], i) => {
     if (i >= k) { dropped.push(nameOf(exId)); return; }
-    items.push([exId, sets[i], reps]);
+    /* slice(3) carries a phys item's metadata through the cap (v81); a
+       legacy three-element item has nothing there and is unchanged. */
+    items.push([exId, sets[i], reps].concat(tpl.items[i].slice(3)));
     if (sets[i] < full) trimmed.push({ name: nameOf(exId), from: full, to: sets[i] });
   });
-  return { title: tpl.title, est: Math.max(1, Math.round(spent / 60)), items, style: tpl.style || null, dropped, trimmed, capMins: mins, fullEst: tpl.est };
+  return { title: tpl.title, est: Math.max(1, Math.round(spent / 60)), items, style: tpl.style || null, dropped, trimmed, capMins: mins, fullEst: tpl.est, phys: tpl.phys || null };
 }
 
 /* =====================================================================
@@ -2337,10 +2343,25 @@ function applyDayOverrides(weeks) {
     days: w.days.map(d => (DAY_OVERRIDES[d.date] ? dayFromPlan(d.date, DAY_OVERRIDES[d.date]) : d)),
   }));
 }
-function buildProgram() {
+/* The calendar as it was before v81: the race block and the thirty-week
+   hypertrophy block. Still built in full, because the weeks already lived
+   come from it — and still exported, because the tests that pin that
+   calendar down should keep pinning it down. */
+function buildLegacyProgram() {
   const weeks = applyDayOverrides(
     buildRaceBlock().concat(buildOffseason(null, null))
   );
+  weeks.forEach((w, i) => { w.num = i + 1; });
+  return { startDate: PROGRAM_START, weeks };
+}
+/* v81: everything up to Sun 29 Nov 2026 is the legacy calendar exactly as
+   it was lived; from Mon 30 Nov it is the physique programme. The one day
+   changed in the past-facing half is that last Sunday (PHYS_BRIDGE). */
+function buildProgram() {
+  const lived = buildLegacyProgram().weeks.filter(w => w.days[0].date < PHYS_START).map(w => ({
+    ...w, days: w.days.map(d => (d.date === PHYS_BRIDGE.date ? dayFromPlan(d.date, PHYS_BRIDGE.plan) : d)),
+  }));
+  const weeks = lived.concat(buildPhysique());
   weeks.forEach((w, i) => { w.num = i + 1; });
   return { startDate: PROGRAM_START, weeks };
 }
@@ -2832,6 +2853,12 @@ const PHASE_POLICY = {
   // loads themselves are held rather than cut — it is a running recovery
   // week, not a gym deload.
   down:     { label: 'down week', rpeAdj: -0.5, allowUp: false, hold: 'Down week: volume cut by the plan, load stays put — build again next week.' },
+  // v81 physique programme. Loads there are set by physPrescription() (double
+  // progression), not by this ladder; these two exist so everything that
+  // looks a phase up by key — RPE bands, the hard-set share, an exercise
+  // swapped in mid-session — finds a sane answer.
+  phys:       { label: 'physique block', rpeAdj: 0, allowUp: true, upMult: 1, maxUpPct: 8, atTargetHold: false },
+  physDeload: { label: 'recovery week', rpeAdj: -1, allowUp: false, hold: 'Recovery week: half the sets, same weights — nothing to prove this week.' },
 };
 function phasePolicy(key) { return PHASE_POLICY[key] || PHASE_POLICY.build; }
 
@@ -2841,6 +2868,7 @@ function phasePolicy(key) { return PHASE_POLICY[key] || PHASE_POLICY.build; }
    rebuild). */
 function phaseKeyFromLabel(label) {
   const s = String(label || '').toLowerCase();
+  if (/^physique/.test(s)) return 'phys';          // must lead: 'Rebuild' would otherwise match /build/
   if (/recovery week/.test(s)) return 'deload';
   if (/hypertrophy.*deload/.test(s)) return 'hyperDeload';
   if (/hypertrophy|transition/.test(s)) return 'hypertrophy';
@@ -3095,6 +3123,1290 @@ function e1rm(weight, reps, rpe) {
   return weight * (1 + total / 30);
 }
 
+/* =====================================================================
+   PHYSIQUE PROGRAM (v81) — the overhaul
+   =====================================================================
+   From Mon 30 Nov 2026 the calendar stops being the thirty-week hypertrophy
+   block and becomes this. Everything logged before that date keeps its
+   template ids, phases and history; nothing below rewrites the past.
+
+   What the athlete asked for, in his words: aesthetics first (chest, arms,
+   shoulders, a V-taper) while cutting; variety; "the things that drive the
+   best outcomes"; a plan that visibly progresses; and to stay injury free —
+   with a sore right lower back, a right groin that is sharp on adduction, a
+   left shoulder operated on ~15 years ago with reduced range, and sleep
+   broken by young children. No running, cardio for health only.
+
+   What that turns into:
+
+   1. THE SPLIT. Five lifting days, two easy-cardio days. Chest & Back twice,
+      Shoulders & Arms twice, one Legs & Core day. Priority muscles get
+      14-20 weekly sets across two exposures [P1]; legs hold at a maintenance
+      dose while the back and groin settle, and climb back as they clear.
+   2. INJURY-AWARE SELECTION. Every exercise carries a 0-2 risk rating for
+      the back, the groin and the shoulder (PHYS_RISK). Each area has a status
+      — protect / careful / clear — and a slot only resolves to an exercise
+      the current status allows (physAllowed). Change the status and the
+      exercises change with it; nothing has to be remembered mid-session.
+   3. DOUBLE PROGRESSION ON REAL INCREMENTS. A rep range, not a rep target.
+      Add reps at a weight until every set reaches the top of the range, then
+      take the next weight the gym actually has and start again at the bottom
+      (physPrescription). The old engine nudged load by 0.5-1 kg at fixed
+      reps, which suits a barbell and a runner; a 46.5 kg leg extension or a
+      30.5 kg dumbbell does not exist.
+   4. BLOCKS WITH A CHARACTER. Four weeks each: Rebuild, Stretch, Density,
+      Strength. The exercises, rep ranges, rests and set structure change at
+      every boundary [P4]; inside a block the anchors stay put so the numbers
+      mean something. Each block runs Calibrate → Build → Push → Peak, and
+      the calibration week of the next block is the lighter week — there is
+      no separate deload week to "waste" [P5].
+   5. CARDIO FOR HEALTH. Easy, low-impact, measured in minutes per week.
+      Concurrent cardio does not cost muscle [P6], and a walking programme
+      roughly doubled the time before a back flared again in a large
+      Australian trial [P7].
+
+   Evidence base (verified against the journal record, Nov 2026):
+   [P1] Pelland JC, Remmert JF, Robinson ZP, Hinson SR, Zourdos MC. The
+        resistance training dose-response: meta-regressions exploring the
+        effects of weekly volume and frequency on muscle hypertrophy and
+        strength gain. SportRxiv preprint, 2024 — more weekly sets grow more
+        muscle with diminishing returns, and counting indirect sets as half
+        a set fitted the data best. Earlier: Schoenfeld, Ogborn, Krieger,
+        J Sports Sci 2017 [H1].
+   [P2] Robinson ZP, Pelland JC, Remmert JF, et al. Exploring the
+        dose-response relationship between estimated resistance training
+        proximity to failure, strength gain, and muscle hypertrophy. Sports
+        Med 2024;54(9):2209-31 — growth improves as sets finish closer to
+        failure; strength does not need it. → 1-3 reps in reserve, the last
+        week of a block harder than the first.
+   [P3] Refalo MC, Trexler ET, Helms ER. Effect of dietary protein on
+        fat-free mass in energy-restricted, resistance-trained individuals:
+        an updated systematic review with meta-regression. Strength Cond J —
+        roughly 1.9 g/kg/day and up preserved lean mass best in a deficit.
+        → the 150-170 g/day protein line in WHY_PHYS.
+   [P4] Kassiano W, Nunes JP, Costa B, et al. Does varying resistance
+        exercises promote superior muscle hypertrophy and strength gains? A
+        systematic review. J Strength Cond Res 2022;36(6):1753-62 —
+        some systematic variation helps regional growth and strength;
+        excessive, random rotation costs progress. → anchors fixed for a whole block,
+        accessories rotate at the boundary, never mid-block.
+   [P5] Coleman M, Burke R, Augustin F, et al. Gaining more from doing less?
+        PeerJ 2024;12:e16777 [H10] — a deload week mid-programme did not
+        help growth and cost a little strength. → no scheduled deload weeks;
+        a recovery week is offered only when the data says so
+        (physRecoverySignal).
+   [P6] Schumann M, Feuerbacher JF, Sünkeler M, et al. Compatibility of
+        concurrent aerobic and strength training for skeletal muscle size and
+        function. Sports Med 2022;52(3):601-12 [H11].
+   [P7] Pocovi NC, Lin C-WC, French SD, et al. Effectiveness and
+        cost-effectiveness of an individualised, progressive walking and
+        education intervention for the prevention of low back pain
+        recurrence in Australia (WalkBack). Lancet 2024;404(10448):134-44 —
+        median time to a recurrence 208 days with the walking programme
+        against 112 without.
+   [P8] Hölmich P, Uhrskou P, Ulnits L, et al. Effectiveness of active
+        physical training as treatment for long-standing adductor-related
+        groin pain in athletes. Lancet 1999;353(9151):439-43; and the
+        Copenhagen adduction trials that followed (e.g. Phys Sportsmed
+        2024;52(5):497-506) — adductor rehab starts with static squeezes
+        against a ball and progresses to side-lying and Copenhagen loading. → the three-stage
+        adductor slot on the leg day.
+   [P9] Knowles OE, Drinkwater EJ, Urwin CS, Lamon S, Aisbett B. Inadequate
+        sleep and muscle strength: implications for resistance training. J Sci
+        Med Sport 2018;21(9):959-68; Lamon S, et al. Physiol Rep 2021;9(1):
+        e14660 — one short night barely moves strength, several in a row
+        drag multi-joint lifts down, and sleep loss blunts muscle protein
+        synthesis. → a short night trims SETS, never load (physGuidance).
+   [P10] Maeo 2021/2023 [H6][H7] and Kassiano 2023 [H8] — training at long
+        muscle lengths. → the Stretch block's selection and its
+        lengthened-partial finisher.
+   ===================================================================== */
+const PHYS_START = '2026-11-30';       // Monday. The first day of the new programme.
+const PHYS_BLOCK_WEEKS = 4;
+const PHYS_BLOCKS = 6;                 // what the roadmap shows at once: 24 weeks, to Sun 16 May 2027
+/* The calendar itself runs a full year (13 blocks, to Sun 28 Nov 2027). The
+   themes cycle by formula, so there is no reason for the app to dead-end in
+   May with nothing on Today; six blocks is a horizon to plan against, not
+   an expiry date. */
+const PHYS_CAL_BLOCKS = 13;
+const PHYS_AREAS = ['back', 'groin', 'shoulder'];
+const PHYS_AREA_LABEL = { back: 'Lower back', groin: 'Groin / hip', shoulder: 'Left shoulder' };
+const PHYS_LEVEL_LABEL = ['Clear', 'Careful', 'Protect'];
+
+/* ---- new exercises ----
+   The library was built for a runner and then for a barbell-led growth
+   block. What it lacked for THIS programme was the supported, joint-friendly
+   end of every pattern: machine and cable flyes, chest-supported and
+   neutral-grip pulling, machine delts, a seated curl, and the rehab-grade
+   hip work a sore back and groin need. Same shape as every other entry. */
+const PHYS_EXERCISES = {
+  pecdeck:      { name: 'Pec-Deck Fly', group: 'upper', mode: 'reps', rest: 75, rpe: [8, 9], swaps: ['lowcablefly', 'machpress'], equip: ['machine'], cue: 'Handles at chest height. Squeeze the elbows together; open only as far as the shoulder stays comfortable.' },
+  lowcablefly:  { name: 'Low-to-High Cable Fly', group: 'upper', mode: 'reps', rest: 75, rpe: [8, 9], swaps: ['pecdeck', 'incmach'], equip: ['cable'], cue: 'Pulleys low, scoop the hands up and in to eye level. Upper chest lifts it — not the front of the shoulder.' },
+  sapulldown:   { name: 'Straight-Arm Pulldown', group: 'upper', mode: 'reps', rest: 60, rpe: [8, 9], swaps: ['ngpulldown', 'incrow'], equip: ['cable'], cue: 'Arms long, sweep the bar to your thighs with the lats. Ribs down — no leaning back to finish.' },
+  incrow:       { name: 'Incline-Bench DB Row', group: 'upper', mode: 'reps', rest: 90, rpe: [8, 8], swaps: ['csrow', 'sealrow'], equip: ['dumbbell', 'bench'], cue: 'Chest on a 30–45° bench, row both dumbbells to your hips. The bench carries your back. Weight = per dumbbell.' },
+  ngpulldown:   { name: 'Neutral-Grip Lat Pulldown', group: 'upper', mode: 'reps', rest: 120, rpe: [8, 8], wu: 'machine', swaps: ['latpull', 'pullup'], equip: ['machine'], cue: 'Palms facing each other, elbows down to your ribs. The kindest overhead position for a shoulder.' },
+  sacablerow:   { name: 'Single-Arm Cable Row', group: 'upper', mode: 'reps', perSide: true, rest: 60, rpe: [8, 8], swaps: ['incrow', 'csrow'], equip: ['cable'], cue: 'Seated, free hand braced on your knee. Let the arm reach long, then drive the elbow past your ribs.' },
+  machshoulder: { name: 'Machine Shoulder Press', group: 'upper', mode: 'reps', rest: 120, rpe: [8, 8], wu: 'machine', swaps: ['landmine', 'machlatraise'], equip: ['machine'], cue: 'Neutral grips if the machine has them. Press through the range the shoulder gives you — never force the top.' },
+  machlatraise: { name: 'Machine Lateral Raise', group: 'upper', mode: 'reps', rest: 60, rpe: [8, 9], swaps: ['cablelatraise', 'latraise'], equip: ['machine'], cue: 'Elbows on the pads, lift to shoulder height, slow on the way down. No shrugging.' },
+  cablereardelt:{ name: 'Cable Rear-Delt Fly', group: 'upper', mode: 'reps', rest: 60, rpe: [8, 9], swaps: ['revpec', 'facepull'], equip: ['cable'], cue: 'Cables crossed at shoulder height, hold the cable ends. Sweep the arms wide and back — hands travel out, not down.' },
+  dbcurl:       { name: 'Seated DB Curl', group: 'upper', mode: 'reps', rest: 60, rpe: [8, 9], swaps: ['cablecurl', 'preachercurl'], equip: ['dumbbell', 'bench'], cue: 'Back against an upright bench, palms up, elbows still. Sitting takes the lower back out of it. Weight = per dumbbell.' },
+  revcurl:      { name: 'Reverse EZ-Bar Curl', group: 'upper', mode: 'reps', rest: 60, rpe: [8, 9], swaps: ['hammercurl', 'cablecurl'], equip: ['barbell'], cue: 'Overhand grip, elbows pinned, light and strict. This one is forearms and the muscle under the biceps.' },
+  machdip:      { name: 'Machine Dip', group: 'upper', mode: 'reps', rest: 90, rpe: [8, 8], wu: 'machine', swaps: ['pushdown', 'skullcrusher'], equip: ['machine'], cue: 'Elbows tucked, press to lockout. Let the handles rise only until your upper arms are level — no deeper.' },
+  slegext:      { name: 'Single-Leg Extension', group: 'lower', mode: 'reps', perSide: true, rest: 60, rpe: [8, 9], swaps: ['legext'], equip: ['machine'], cue: 'One leg at a time, two-second squeeze at the top, three seconds down. Weaker leg first.' },
+  lyingcurl:    { name: 'Lying Leg Curl', group: 'lower', mode: 'reps', rest: 75, rpe: [8, 9], swaps: ['legcurl'], equip: ['machine'], cue: 'Hips pressed into the pad the whole rep — if they lift, the weight is too heavy.' },
+  gbridge:      { name: 'Glute Bridge (pause)', group: 'lower', mode: 'reps', rest: 60, rpe: [8, 9], swaps: ['slhipthrust', 'hipabd'], equip: ['dumbbell'], cue: 'On the floor, both feet down, a dumbbell or plate on your hips. Lift, squeeze for two seconds, lower slowly. Weight 0 = bodyweight.' },
+  hipabd:       { name: 'Hip Abduction Machine', group: 'lower', mode: 'reps', rest: 45, rpe: [8, 9], swaps: ['sideplank'], equip: ['machine'], cue: 'Sit tall, push the knees apart — only as wide as the groin is comfortable — pause a second, return slowly.' },
+  addsqueeze:   { name: 'Adductor Squeeze Hold', group: 'lower', mode: 'time', rest: 30, rpe: null, swaps: ['hipabd'], equip: [], cue: 'On your back, knees bent, a ball or rolled towel between them. Squeeze at about half effort and hold. Pain stays at 2 out of 10 or under.' },
+  copenshort:   { name: 'Short-Lever Copenhagen', group: 'lower', mode: 'time', perSide: true, rest: 45, rpe: null, swaps: ['addsqueeze', 'sideplank'], equip: ['bench'], cue: 'Side plank with the top KNEE on the bench, not the foot. Hips up, hold. Seconds per side.' },
+  deadbug:      { name: 'Dead Bug', group: 'upper', mode: 'bw', perSide: true, rest: 45, rpe: null, swaps: ['plank', 'pallof'], equip: [], cue: 'Lower back flat on the floor. Lower the opposite arm and leg slowly; stop the moment the back wants to arch.' },
+  plank:        { name: 'Front Plank', group: 'upper', mode: 'time', rest: 45, rpe: null, swaps: ['deadbug', 'pallof'], equip: [], cue: 'Elbows under shoulders, squeeze the glutes, pull elbows toward toes. Hard and short beats long and saggy.' },
+};
+const PHYS_INSIGHTS = {
+  pecdeck:      { why: 'A fly on rails: the chest works through its full squeeze while the machine keeps the shoulder on a fixed, repeatable path.', deep: 'Presses share their work with the triceps and front delts; a fly is the chest on its own. The pec-deck does it with the arms supported, so you choose exactly how far back the handles travel — which is what an operated shoulder needs — and the resistance does not vanish at the top the way a dumbbell fly does. Stop the stretch a little before the shoulder complains and take the reps close to failure.' },
+  lowcablefly:  { why: 'Lifting the arms up and in is the upper chest\'s own job — this is the fill-in under the collarbone that makes a chest look full in a T-shirt.', deep: 'The clavicular fibres of the pec run upward toward the collarbone, so a fly that travels from the hips to eye level lines the pull up with them. Starting low also means the arms never open far behind the body, which makes it far easier on the front of the shoulder than a mid-height cable fly. Light, strict and slow on the way down.' },
+  sapulldown:   { why: 'Lats without the biceps — the arms stay straight, so the muscle that gives your back its width cannot hand the work off.', deep: 'Every row and pulldown is limited by the elbow flexors as much as the lats. Keeping the arms long takes them out and loads the lat from a deep overhead stretch down to the hip. It pairs well after pulldowns for exactly that reason, and standing tall with the ribs down keeps the lower back out of it.' },
+  incrow:       { why: 'A heavy row with your chest on the bench — the upper back does all of it and the lower back does none.', deep: 'A bent-over row is limited by how long the lower back can hold the position, which is the last thing to ask of it right now. Lying chest-down on an incline removes that limit entirely: the mid-back, rear delts and lats take the whole load and the spine is simply resting. Let the shoulder blades spread at the bottom and squeeze them together at the top.' },
+  ngpulldown:   { why: 'The width builder in the grip a shoulder likes best — palms facing in keeps the joint in its roomiest position overhead.', deep: 'A wide overhand grip puts the shoulder into its tightest corner at the top of every rep. Turning the palms to face each other opens that space up, which is why it tends to be the comfortable grip for a shoulder with less range, and it loses nothing for the lats. Full stretch at the top, elbows to the ribs, no leaning back to steal the last few centimetres.' },
+  sacablerow:   { why: 'One side at a time, with a long reach at the start — the lat gets a stretch a two-handed row never reaches.', deep: 'Working one arm lets the shoulder blade travel all the way forward before each rep, so the lat is loaded from a longer position, and it shows up a weaker side that a bar would hide. Bracing the free hand on your knee keeps the torso still so the back muscles, not a twist, move the weight.' },
+  machshoulder: { why: 'Overhead pressing with the path fixed and the back supported — front and side delts loaded hard without asking the shoulder for range it does not have.', deep: 'A barbell overhead press demands full shoulder flexion and a braced lower back. The machine removes both demands: the seat supports the spine and you can stop the handles wherever the shoulder stops being comfortable. That is still plenty to grow the delts, and it is the pressing slot to drop first if the shoulder is having a bad day.' },
+  machlatraise: { why: 'Side delts are what make shoulders look wide, and the machine keeps tension on them through the whole lift.', deep: 'With dumbbells the bottom third of a lateral raise is almost free. Pads on the elbows fix that, and they take the grip and the wrist out of it so the delt is the only thing that can fail. Width across the shoulders is most of a V-taper, so this slot shows up three times a week.' },
+  cablereardelt:{ why: 'Rear delts round off the shoulder from the side and the back, and a crossed cable keeps them loaded from the first centimetre.', deep: 'The back of the shoulder is the part pressing never trains and rowing only half trains. Crossing the cables gives a long, constant pull across the body and out wide. It is also the work that balances all the pressing for the shoulder joint itself — worth more than its size suggests on a shoulder that has been operated on.' },
+  dbcurl:       { why: 'A plain, heavy curl with nowhere to cheat — and sitting down means the lower back has no part in it.', deep: 'Standing barbell curls drift into a lean-back as the set gets hard, which is free load on a sore back. Sitting against an upright bench removes the option. Palms up the whole way, elbows still, full stretch at the bottom. This is the curl the numbers get tracked on while the barbell is off the menu.' },
+  revcurl:      { why: 'Forearms and the brachialis — the muscle under the biceps that pushes it up and makes the whole upper arm thicker.', deep: 'Turning the palms down takes the biceps out of its strongest position and hands the work to the brachialis and the forearm extensors. Bigger forearms are most of what a rolled sleeve shows, and no other lift here trains them directly. Light, strict, and slow down.' },
+  machdip:      { why: 'The heaviest triceps work available without hanging your shoulders off a pair of bars.', deep: 'A bodyweight dip takes the shoulder into deep extension under load, which is exactly the position an operated shoulder dislikes. The machine lets you set the top of the range, stay upright and push real weight through the triceps to lockout. Elbows tucked; stop the handles when your upper arms are level.' },
+  slegext:      { why: 'Quads one at a time with a pause at the top — real quad work that puts nothing through the spine or the groin.', deep: 'While squats and presses are off the menu, the extension is how the quads keep their size. One leg at a time with a two-second squeeze makes a modest weight hard, finds the weaker side, and keeps the hips completely still. Lean back a little to lengthen the muscle that crosses the hip.' },
+  lyingcurl:    { why: 'Hamstrings from a different hip angle to the seated curl — a second look at the same muscle.', deep: 'The seated curl trains the hamstrings at long length and stays the main one. Lying flat shortens them at the hip and shifts the emphasis toward the outer hamstring and the end of the range. Keep the hips down: once they lift, the lower back is arching to help.' },
+  gbridge:      { why: 'Glutes loaded with the spine resting on the floor — the hip-extension work a sore back can do today, and the first rung back toward hinging.', deep: 'Hip thrusts, back extensions and deadlifts all train the glutes by extending the hip; this is the same job with the lower back fully supported and both feet down, so nothing twists. The two-second squeeze at the top is what makes a light load count. When the back steps down a status, the 45° back extension and then the RDL take this slot over.' },
+  hipabd:       { why: 'The muscles on the outside of the hip hold the pelvis level — strong ones take work off the lower back with every step.', deep: 'Strengthening the outer hip is a standard part of rehab when a lower back or hip is sore on one side, and it is very trainable. This is the simplest way to load it with no balance or spinal demand. Pause at the widest point and control the return.' },
+  addsqueeze:   { why: 'Stage one of rebuilding the groin: a gentle hold the adductors can tolerate, which calms the pain and starts the strength coming back.', deep: 'Adductor rehab has a well-tested order: pain-free isometric squeezes first, then side-lying lifts and short-lever Copenhagens, then full loading [P8]. A hold at about half effort is usually comfortable even when moving the leg in is sharp. If two out of ten becomes five, ease off the squeeze; if it stays sharp, leave it out and show your physio.' },
+  copenshort:   { why: 'Stage two for the groin: the Copenhagen with the lever shortened, so the adductors load properly but at a fraction of the full version.', deep: 'Supporting the top leg at the knee rather than the ankle shortens the lever and takes a lot of the demand off the adductors. It is the bridge between squeeze holds and the full Copenhagen, one of the best-studied exercises for building adductor strength [P8]. Move on only when this is pain-free for thirty seconds a side.' },
+  deadbug:      { why: 'Abs that hold the spine still while the arms and legs move — the kind of core strength a sore back actually uses.', deep: 'Crunches bend the spine under load; this trains the abs to stop it moving at all, which is their job in every lift and in daily life. Keeping the lower back flat on the floor while a leg lowers is harder than it looks. Slow reps, and the set ends when the back starts to arch.' },
+  plank:        { why: 'A hard brace through the whole trunk with the spine in neutral — abs without bending the back.', deep: 'Done lazily a plank is a rest. Done with the glutes squeezed and the elbows pulled toward the toes it becomes a maximal brace that few people can hold for forty seconds. That is the version to do: shorter and harder, never sagging at the hips.' },
+};
+const PHYS_HOWTO = {
+  pecdeck:      { steps: ['Set the seat so the handles line up with the middle of your chest.', 'Sit tall, shoulder blades back against the pad, slight bend in the elbows.', 'Bring the handles together in front of your chest and squeeze for a beat.', 'Open slowly, only as far as the shoulder stays comfortable — set the start pin forward if it reaches too far back.'] },
+  lowcablefly:  { steps: ['Set both pulleys at the lowest notch and take a handle in each hand.', 'Step forward into a split stance, arms down and slightly out, palms forward.', 'Scoop both hands up and together until they meet at eye level.', 'Lower slowly along the same arc. Keep the weight light enough that the chest, not the shoulder, is doing it.'] },
+  sapulldown:   { steps: ['Set a pulley high with a straight bar or rope. Stand a step back, hinge forward a few degrees.', 'Arms straight out in front, hands just above head height — feel the lats stretch.', 'Keeping the elbows locked soft, sweep the bar down in an arc to your thighs.', 'Return slowly to the stretch. If your ribs flare or you lean back, it is too heavy.'] },
+  incrow:       { steps: ['Set a bench to 30–45° and lie chest-down on it, a dumbbell in each hand.', 'Let the arms hang straight and the shoulder blades spread.', 'Row both dumbbells toward your hips, elbows close to your sides.', 'Squeeze the shoulder blades together, then lower all the way. Your chest never leaves the bench.'] },
+  ngpulldown:   { steps: ['Clip on a neutral-grip (palms-facing) handle and lock your thighs under the pad.', 'Start with the arms fully stretched, chest lifted slightly.', 'Pull the handle to your upper chest, driving the elbows down toward your ribs.', 'Let it rise under control to a full stretch. Stay upright — no swinging back.'] },
+  sacablerow:   { steps: ['Sit at a low cable with a single handle, feet braced, free hand on your knee.', 'Let the working arm reach forward until the shoulder blade slides round your ribs.', 'Pull the elbow back past your side without twisting your torso.', 'Return to the long reach every rep. All reps one side, then swap.'] },
+  machshoulder: { steps: ['Set the seat so the handles start level with your ears or just below.', 'Back flat against the pad, feet planted, neutral grips if there are any.', 'Press up until your arms are nearly straight — stop short of any pinch in the shoulder.', 'Lower slowly to the start. If the bottom position pinches, raise the seat a notch.'] },
+  machlatraise: { steps: ['Sit facing the pad, forearms or elbows against the arm pads.', 'Keep your shoulders down away from your ears.', 'Raise the elbows out to the sides until they are level with your shoulders.', 'Lower over three seconds. No bouncing out of the bottom.'] },
+  cablereardelt:{ steps: ['Set two pulleys at shoulder height. Take the left cable in your right hand and the right cable in your left.', 'Step back so the cables cross in front of you, arms straight out ahead.', 'Sweep both arms out wide and slightly back, like opening a pair of doors.', 'Return slowly until your hands cross again. Shoulders stay down the whole time.'] },
+  dbcurl:       { steps: ['Sit on a bench set upright, back against the pad, a dumbbell in each hand, palms forward.', 'Curl both dumbbells up without letting the elbows drift forward.', 'Squeeze at the top for a beat.', 'Lower over three seconds to a full stretch. No rocking — that is what the bench is for.'] },
+  revcurl:      { steps: ['Take an EZ bar with an overhand grip on the angled parts, hands shoulder-width.', 'Stand tall, elbows pinned to your sides.', 'Curl the bar up, keeping the wrists straight.', 'Lower slowly. Start lighter than you think — the forearms give out long before the biceps.'] },
+  machdip:      { steps: ['Sit in the machine, belt or pads snug, hands on the handles beside your hips.', 'Tuck your elbows in and keep your chest up.', 'Press the handles down until your arms are straight.', 'Let them rise until your upper arms are about level with the floor, then press again.'] },
+  slegext:      { steps: ['Set the machine as for a normal leg extension, then work one leg.', 'Extend to a full lockout and hold the squeeze for two seconds.', 'Lower over three seconds.', 'Finish all the reps on the weaker leg first, then match them on the other.'] },
+  lyingcurl:    { steps: ['Lie face down, knees just off the end of the bench, pad on the back of your ankles.', 'Press your hips into the bench and keep them there.', 'Curl your heels toward your backside as far as the machine allows.', 'Lower slowly to nearly straight. No hip lift, no jerk at the start.'] },
+  gbridge:      { steps: ['Lie on your back, knees bent, feet flat and hip-width, a dumbbell or plate resting across your hips.', 'Flatten your ribs down, then lift your hips until knees, hips and shoulders line up.', 'Squeeze your glutes hard for two seconds — the lift comes from the hips, not from arching the back.', 'Lower slowly. Start with bodyweight if the back is at all unsure.'] },
+  hipabd:       { steps: ['Sit tall in the machine with the pads on the outside of your knees.', 'Push your knees apart, stopping short of any pull in the groin.', 'Pause for a second at the widest point.', 'Return slowly without letting the weight stack touch down.'] },
+  addsqueeze:   { steps: ['Lie on your back, knees bent, feet flat. Put a ball, foam roller or rolled towel between your knees.', 'Squeeze it at about half effort — firm, not maximal.', 'Hold for the time, breathing normally.', 'Pain should stay at 2 out of 10 or less. If it rises, squeeze less hard; if it is sharp, stop.'] },
+  copenshort:   { steps: ['Lie on your side, forearm on the floor, elbow under your shoulder.', 'Rest the inside of your top KNEE on a bench, bottom leg underneath.', 'Lift your hips so your body is a straight line and hold.', 'Stop if the groin becomes sharp. Same time on the other side.'] },
+  deadbug:      { steps: ['Lie on your back, arms straight up, hips and knees bent to 90°.', 'Press your lower back into the floor and keep it there.', 'Slowly lower one arm overhead and the opposite leg toward the floor.', 'Return and swap sides. The rep count is per side.'] },
+  plank:        { steps: ['Forearms on the floor, elbows under shoulders, legs straight.', 'Squeeze your glutes and tuck your tailbone slightly.', 'Pull your elbows toward your toes without moving them — everything tightens.', 'Hold for the time. End the set the moment your hips sag.'] },
+};
+/* Two exercises that were swap-only until now and so never owed anyone
+   steps. The leg day can schedule both. */
+Object.assign(PHYS_HOWTO, {
+  adductor:  { steps: ['Sit tall in the machine with the pads on the inside of your knees, set to a start position that is a stretch but not a strain.', 'Squeeze your knees together under control.', 'Pause for a second with the pads touching.', 'Let them open slowly over three seconds. Never let the stack drop you into the stretch.'] },
+  sideplank: { steps: ['Lie on your side, forearm on the floor, elbow under your shoulder, legs straight and stacked.', 'Lift your hips until your body is one straight line.', 'Raise the top leg a little and hold it there.', 'Hold for the time, hips high. Same on the other side.'] },
+});
+const PHYS_MUSCLES = {
+  pecdeck: ['chest'], lowcablefly: ['chest'], sapulldown: ['back'], incrow: ['back'], ngpulldown: ['back'], sacablerow: ['back'],
+  machshoulder: ['shoulders'], machlatraise: ['shoulders'], cablereardelt: ['shoulders', 'back'],
+  dbcurl: ['biceps'], revcurl: ['biceps'], machdip: ['triceps', 'chest'],
+  slegext: ['quads'], lyingcurl: ['hams'], gbridge: ['glutes'], hipabd: ['glutes'], addsqueeze: ['adductors'], copenshort: ['adductors', 'core'],
+  deadbug: ['core'], plank: ['core'],
+};
+Object.assign(EXERCISES, PHYS_EXERCISES);
+Object.assign(INSIGHTS, PHYS_INSIGHTS);
+Object.assign(HOWTO, PHYS_HOWTO);
+Object.assign(MUSCLE_MAP, PHYS_MUSCLES);
+for (const id in PHYS_HOWTO) if (EXERCISES[id]) Object.assign(EXERCISES[id], PHYS_INSIGHTS[id] || {}, PHYS_HOWTO[id]);
+
+/* ---- joint risk ----
+   [back, groin, shoulder], each 0-2:
+     0  loads the area little or not at all — fine even when it is flared
+     1  loads it moderately, or in a supported / self-limiting way — fine
+        once it is settling
+     2  loads it hard or at end range — only when it is clear
+   A status of Protect (2) allows only 0s, Careful (1) allows 0-1, Clear (0)
+   allows everything: an exercise is allowed when risk <= 2 - status.
+   These are programming judgements, not diagnoses. The ones that came from
+   this athlete's own log rather than first principles: cable flyes hurt the
+   left shoulder (28 Sep) while the pec-deck did not; squats produced the
+   groin soreness (13 Oct) and the back pain (10-24 Nov); the RDL produced
+   back pain (13 Nov). Anything not listed is treated as 0 — and a test
+   asserts that nothing a pool can schedule is left unlisted. */
+const PHYS_RISK = {
+  // chest
+  bench: [0, 0, 1], dbbench: [0, 0, 1], machpress: [0, 0, 0], incline: [0, 0, 1], incmach: [0, 0, 0], pushup: [0, 0, 1],
+  pecdeck: [0, 0, 1], lowcablefly: [0, 0, 1], cableflye: [0, 0, 2], dbflye: [0, 0, 2], pullover: [0, 0, 2], dip: [0, 0, 2],
+  closegrip: [0, 0, 1], diamondpu: [0, 0, 1], machdip: [0, 0, 1],
+  // back
+  pullup: [0, 0, 1], latpull: [0, 0, 1], ngpulldown: [0, 0, 1], assistpull: [0, 0, 1], sapulldown: [0, 0, 1],
+  csrow: [0, 0, 0], sealrow: [0, 0, 0], incrow: [0, 0, 0], cablerow: [1, 0, 0], sacablerow: [1, 0, 0], dbrow: [1, 0, 0],
+  tbarrow: [2, 0, 0], pendlayrow: [2, 0, 0],
+  // shoulders
+  ohp: [2, 0, 2], dbshoulder: [1, 0, 1], machshoulder: [0, 0, 1], landmine: [1, 0, 0],
+  latraise: [0, 0, 0], cablelatraise: [0, 0, 0], machlatraise: [0, 0, 0], uprightrow: [0, 0, 2],
+  reardelt: [1, 0, 0], revpec: [0, 0, 0], facepull: [0, 0, 0], cablereardelt: [0, 0, 0], bandpull: [0, 0, 0],
+  // arms
+  bbcurl: [1, 0, 0], dragcurl: [1, 0, 0], revcurl: [0, 0, 0], hammercurl: [0, 0, 0], dbcurl: [0, 0, 0], inclinecurl: [0, 0, 1],
+  bayesiancurl: [0, 0, 1], preachercurl: [0, 0, 0], spidercurl: [0, 0, 0], cablecurl: [0, 0, 0], concurl: [0, 0, 0],
+  pushdown: [0, 0, 0], overheadext: [0, 0, 1], ropeext: [0, 0, 1], skullcrusher: [0, 0, 0], kickback: [1, 0, 0],
+  // legs
+  squat: [2, 2, 0], frontsquat: [2, 1, 0], hacksquat: [1, 0, 0], legpress: [1, 0, 0], slpress: [1, 0, 0], gobletsquat: [1, 0, 0],
+  sissysquat: [0, 0, 0], bss: [1, 1, 0], revlunge: [1, 1, 0], walkinglunge: [1, 1, 0], stepup: [1, 0, 0],
+  legext: [0, 0, 0], slegext: [0, 0, 0], legcurl: [0, 0, 0], lyingcurl: [1, 0, 0],
+  rdl: [2, 0, 0], trapbar: [2, 0, 0], goodmorning: [2, 0, 0], slrdl: [2, 0, 0], bstance: [2, 0, 0], cableslrdl: [2, 0, 0],
+  backext: [1, 0, 0], pullthrough: [1, 0, 0], hipthrust: [1, 0, 0], glutebridge: [1, 0, 0], slhipthrust: [0, 1, 0], gbridge: [0, 0, 0],
+  hipabd: [0, 0, 0], adductor: [0, 2, 0], copen: [0, 2, 0], copenshort: [0, 1, 0], addsqueeze: [0, 0, 0], sideplank: [0, 0, 0],
+  calfstand: [1, 0, 0], smithcalf: [1, 0, 0], donkeycalf: [1, 0, 0], slcalf: [0, 0, 0], lpcalf: [0, 0, 0], calfseat: [0, 0, 0],
+  slcalfseat: [0, 0, 0], bkcalfpress: [0, 0, 0], seatedcalfdb: [0, 0, 0],
+  // trunk
+  deadbug: [0, 0, 0], plank: [0, 0, 0], pallof: [0, 0, 0], bandpallof: [0, 0, 0], cablechop: [1, 0, 0], cablecrunch: [1, 0, 0],
+  reversecrunch: [1, 0, 0], hangraise: [1, 0, 1], declinesitup: [2, 0, 0], abwheel: [2, 0, 1], carry: [1, 0, 0], safarmer: [1, 0, 0],
+  // jumps and tests
+  boxjump: [2, 2, 0], broadjump: [2, 2, 0], depthdrop: [2, 2, 0], benchmax: [0, 0, 1], chinmax: [0, 0, 1], abmax: [1, 0, 1],
+};
+function physRisk(exId) { return PHYS_RISK[exId] || [0, 0, 0]; }
+/* inj: { back, groin, shoulder } each 0 (clear) … 2 (protect). Missing = 0. */
+function physInj(inj) {
+  const o = {};
+  for (const a of PHYS_AREAS) o[a] = Math.max(0, Math.min(2, Math.round((inj && inj[a]) || 0)));
+  return o;
+}
+function physAllowed(exId, inj) {
+  const r = physRisk(exId), s = physInj(inj);
+  return PHYS_AREAS.every((a, i) => r[i] <= 2 - s[a]);
+}
+/* The areas whose current status rules an exercise out. */
+function physBlockedBy(exId, inj) {
+  const r = physRisk(exId), s = physInj(inj);
+  return PHYS_AREAS.filter((a, i) => r[i] > 2 - s[a]);
+}
+/* Which flagged areas an exercise leans on at all — used to keep the
+   end-of-set intensity techniques off anything near a sore joint. */
+function physTouches(exId, inj) {
+  const r = physRisk(exId), s = physInj(inj);
+  return PHYS_AREAS.filter((a, i) => r[i] > 0 && s[a] > 0);
+}
+
+/* ---- block themes ----
+   One weekly skeleton, four characters. A theme decides which member of
+   each slot's pool leads, the rep ranges, the rest, which pairs run as
+   supersets and what the last set of an accessory looks like. None of it
+   is claimed to grow more muscle than the others: rep ranges from 5 to 20+
+   grow about the same when sets end near failure [H3], supersets save time
+   without costing growth, and the techniques are a way to get close to
+   failure quickly. What the rotation buys is that it does not feel like
+   the same month four times — which is the complaint this exists to fix —
+   while each block still biases selection toward something real: support
+   while joints settle, long muscle lengths [P10], work per minute, load. */
+const PHYS_THEMES = [
+  { key: 'rebuild', name: 'Rebuild', tag: 'Supported positions · slow lowering · supersets throughout',
+    blurb: 'Machines, cables and chest-supported work, three seconds down on every rep. Everything runs as supersets, so a session is about 40 minutes.',
+    why: 'Chest, back, delts and arms keep growing while the back and groin settle — nothing in this block loads the spine.',
+    ranges: { comp: [8, 12], iso: [10, 15], core: [10, 15] }, rest: { comp: 105, iso: 60, core: 40 }, pairRest: { comp: 75, iso: 45 }, pairs: ['A', 'B', 'C', 'D'], tech: 'tempo' },
+  { key: 'stretch', name: 'Stretch', tag: 'Long muscle lengths · lengthened partials',
+    blurb: 'The exercise that loads each muscle at its longest leads every slot. From week 2 the last set of each accessory ends with half-reps in the stretched half. Everything is paired, so a session is about 40 minutes.',
+    why: 'Training a muscle at long length grows it at least as well as full range, and for several muscles better. New exercises, same weekly shape.',
+    ranges: { comp: [8, 12], iso: [10, 15], core: [10, 15] }, rest: { comp: 105, iso: 60, core: 40 }, pairRest: { comp: 75, iso: 45 }, pairs: ['A', 'B', 'C', 'D'], tech: 'lp' },
+  { key: 'density', name: 'Density', tag: 'Supersets everywhere · myo-reps · 45 minutes',
+    blurb: 'Every pair is a superset and the rests come down. From week 2 the last set of each accessory is a myo-rep set. Higher reps, lighter weights, a lot of work per minute.',
+    why: 'Same weekly sets in less time, and a rest for the joints after the heavier blocks. High reps taken close to failure grow as well as low ones.',
+    ranges: { comp: [10, 15], iso: [12, 20], core: [12, 20] }, rest: { comp: 90, iso: 60, core: 40 }, pairRest: { comp: 60, iso: 40 }, pairs: ['A', 'B', 'C', 'D'], tech: 'myo' },
+  { key: 'strength', name: 'Strength', tag: 'Heavier compounds · alternating sets · rep-PR week',
+    blurb: 'Compounds drop to 5–8 reps, accessories to 8–12. The main lifts alternate — a press, then a pull, then two full minutes — so every muscle gets a long rest without a long session. Week 4 ends each main lift with an all-out set.',
+    why: 'Heavier loading for the same muscle, a different feel under the bar, and a clear set of numbers to beat at the end.',
+    ranges: { comp: [5, 8], iso: [8, 12], core: [8, 12] }, rest: { comp: 120, iso: 75, core: 45 }, pairRest: { comp: 90, iso: 60 }, pairs: ['A', 'B', 'C', 'D'], tech: null },
+];
+const PHYS_PAIR_GAP = 15;   // seconds between the two halves of a superset — walking distance, not a rest
+/* The four weeks of a block. `rir` is reps left in the tank, [fewest, most].
+   Week 1 is deliberately the easy one: the exercises are new, so the job is
+   finding the weights, and it doubles as the lighter week after the last
+   block's peak [P5]. */
+const PHYS_ARC = [
+  { key: 'calibrate', name: 'Calibrate', rir: [2, 3], note: 'The one lighter week of the block: new lifts find their weights, familiar ones match last time with 2–3 reps in hand. One more rep every session from next week.' },
+  { key: 'build', name: 'Build', rir: [1, 2], note: 'Beat last week: a rep here, the next weight there. Stop with 1–2 reps left.' },
+  { key: 'push', name: 'Push', rir: [1, 2], note: 'One more set on the priority lifts. Still 1–2 reps left on each set.' },
+  { key: 'peak', name: 'Peak', rir: [0, 1], note: 'The hard week. The last set of every exercise goes to the limit — then the exercises change.' },
+];
+const PHYS_TECH = {
+  tempo: { name: 'Slow lowering', every: true, text: 'Three seconds down on every rep.' },
+  lp:    { name: 'Lengthened partials', text: 'Last set: when you cannot finish another full rep, keep going with 4–6 half-reps in the stretched half of the movement.' },
+  myo:   { name: 'Myo-reps', text: 'Last set: after your final rep, rest 15 seconds and do 3–5 more reps. Repeat until you have done three mini-sets or cannot get 3.' },
+  amrap: { name: 'Rep-out', text: 'Last set: as many clean reps as you can. This is the number the next block has to beat.' },
+};
+/* Exercises where half-reps in the stretched half are safe and worth doing. */
+const PHYS_LP = new Set(['latpull', 'ngpulldown', 'csrow', 'incrow', 'sealrow', 'sacablerow', 'sapulldown', 'legcurl', 'lyingcurl', 'legext', 'slegext',
+  'calfseat', 'lpcalf', 'slcalf', 'calfstand', 'preachercurl', 'inclinecurl', 'bayesiancurl', 'dbcurl', 'cablecurl', 'overheadext', 'ropeext',
+  'skullcrusher', 'latraise', 'cablelatraise', 'machlatraise', 'pecdeck', 'lowcablefly', 'cableflye', 'revpec', 'cablereardelt']);
+/* Rep (or seconds) ranges that belong to the exercise rather than the theme. */
+const PHYS_FIXED_RANGE = {
+  plank: [30, 60], sideplank: [20, 40], copen: [20, 40], copenshort: [15, 30], addsqueeze: [20, 30],
+  deadbug: [8, 12], slhipthrust: [10, 15], gbridge: [10, 15], hipabd: [12, 20], adductor: [12, 15], pallof: [10, 15],
+  calfseat: [10, 15], lpcalf: [10, 15], slcalf: [10, 15], calfstand: [8, 12],
+};
+function physRange(exId, kind, theme) {
+  if (PHYS_FIXED_RANGE[exId]) return PHYS_FIXED_RANGE[exId].slice();
+  const r = (theme || PHYS_THEMES[0]).ranges;
+  return (r[kind] || r.iso).slice();
+}
+
+/* ---- the week ----
+   Each slot names a job, not an exercise. `pool` is the ordered candidates
+   per theme: the first one the current injury status allows is used, the
+   rest are what the swap sheet and the block picker offer. `ss` is the
+   superset letter, `pri` adds a set in weeks 3-4, `anchor` marks the lifts
+   the scoreboard follows. Order inside a session is priority order, so a
+   time cap takes work off the end. */
+const physPool = (rebuild, stretch, density, strength) => ({ rebuild, stretch, density, strength });
+const PHYS_SESSIONS = {
+  physCBA: { title: 'Chest & Back A', short: 'Chest & Back A', note: 'An incline press and pull-ups lead; a second press and row, then a fly and a lat isolation.', focus: 'upper', slots: [
+    { k: 'press1', cat: 'Incline press', kind: 'comp', sets: 3, ss: 'A', pri: true, anchor: true, pool: physPool(['incline', 'incmach', 'machpress'], ['incline', 'incmach', 'machpress'], ['incmach', 'incline', 'machpress'], ['bench', 'dbbench', 'machpress']) },
+    { k: 'pull1', cat: 'Vertical pull', kind: 'comp', sets: 3, ss: 'A', pri: true, anchor: true, pool: physPool(['pullup', 'ngpulldown', 'latpull', 'csrow'], ['ngpulldown', 'pullup', 'latpull', 'sealrow'], ['latpull', 'ngpulldown', 'incrow'], ['pullup', 'latpull', 'csrow']) },
+    { k: 'press2', cat: 'Flat press', kind: 'comp', sets: 3, ss: 'B', pool: physPool(['machpress', 'dbbench', 'incmach'], ['machpress', 'incmach', 'dbbench'], ['machpress', 'pushup', 'incmach'], ['machpress', 'dbbench', 'incmach']) },
+    { k: 'row1', cat: 'Row', kind: 'comp', sets: 3, ss: 'B', pool: physPool(['csrow', 'sealrow', 'incrow'], ['sealrow', 'incrow', 'csrow'], ['csrow', 'incrow', 'sealrow'], ['tbarrow', 'csrow', 'sealrow']) },
+    { k: 'fly1', cat: 'Chest fly', kind: 'iso', sets: 2, ss: 'C', pri: true, pool: physPool(['pecdeck', 'lowcablefly'], ['cableflye', 'pecdeck', 'lowcablefly'], ['pecdeck', 'lowcablefly'], ['pecdeck', 'lowcablefly']) },
+    { k: 'lats1', cat: 'Lat isolation', kind: 'iso', sets: 2, ss: 'C', pri: true, pool: physPool(['sapulldown', 'incrow'], ['pullover', 'sapulldown', 'incrow'], ['sapulldown', 'incrow'], ['sapulldown', 'incrow']) },
+    { k: 'rear1', cat: 'Rear delts', kind: 'iso', sets: 2, ss: null, pool: physPool(['facepull', 'cablereardelt', 'revpec'], ['cablereardelt', 'facepull', 'revpec'], ['revpec', 'facepull'], ['facepull', 'revpec']) },
+  ] },
+  physSA: { title: 'Shoulders & Arms', short: 'Shoulders & Arms', note: 'A shoulder press, side and rear delts, then two curls and two triceps lifts.', focus: 'upper', slots: [
+    { k: 'ohp', cat: 'Shoulder press', kind: 'comp', sets: 3, ss: null, anchor: true, pool: physPool(['machshoulder', 'landmine', 'dbshoulder', 'machlatraise'], ['dbshoulder', 'machshoulder', 'landmine', 'machlatraise'], ['machshoulder', 'landmine', 'machlatraise'], ['dbshoulder', 'machshoulder', 'landmine', 'machlatraise']) },
+    { k: 'side1', cat: 'Side delts', kind: 'iso', sets: 3, ss: 'B', pri: true, pool: physPool(['cablelatraise', 'latraise', 'machlatraise'], ['cablelatraise', 'latraise', 'machlatraise'], ['machlatraise', 'latraise', 'cablelatraise'], ['latraise', 'cablelatraise', 'machlatraise']) },
+    { k: 'rear2', cat: 'Rear delts', kind: 'iso', sets: 3, ss: 'B', pool: physPool(['revpec', 'cablereardelt', 'facepull'], ['cablereardelt', 'revpec', 'facepull'], ['revpec', 'facepull', 'cablereardelt'], ['revpec', 'cablereardelt', 'facepull']) },
+    { k: 'bi1', cat: 'Biceps · main', kind: 'iso', sets: 3, ss: 'C', pri: true, anchor: true, pool: physPool(['preachercurl', 'dbcurl', 'cablecurl'], ['inclinecurl', 'preachercurl', 'dbcurl'], ['cablecurl', 'dbcurl', 'preachercurl'], ['preachercurl', 'dbcurl', 'cablecurl']) },
+    { k: 'tri1', cat: 'Triceps · overhead', kind: 'iso', sets: 3, ss: 'C', pri: true, anchor: true, pool: physPool(['ropeext', 'overheadext', 'skullcrusher', 'pushdown'], ['overheadext', 'ropeext', 'skullcrusher', 'pushdown'], ['pushdown', 'ropeext', 'skullcrusher'], ['skullcrusher', 'ropeext', 'pushdown']) },
+    { k: 'bi2', cat: 'Biceps · second', kind: 'iso', sets: 2, ss: 'D', pool: physPool(['hammercurl', 'concurl', 'cablecurl'], ['spidercurl', 'hammercurl', 'concurl'], ['hammercurl', 'concurl', 'dbcurl'], ['hammercurl', 'cablecurl', 'concurl']) },
+    { k: 'tri2', cat: 'Triceps · second', kind: 'iso', sets: 2, ss: 'D', pool: physPool(['pushdown', 'skullcrusher', 'kickback'], ['skullcrusher', 'pushdown', 'kickback'], ['kickback', 'skullcrusher', 'pushdown'], ['pushdown', 'ropeext', 'kickback']) },
+  ] },
+  physLegs: { title: 'Legs & Core', short: 'Legs & Core', note: 'Quads, hamstrings, hips and calves, plus the outer-hip and groin rebuild work and the trunk.', focus: 'legs', slots: [
+    { k: 'quad1', cat: 'Quads · main', kind: 'comp', sets: 3, ss: 'A', anchor: true, pool: physPool(['legpress', 'hacksquat', 'legext'], ['hacksquat', 'legpress', 'legext'], ['legpress', 'gobletsquat', 'legext'], ['squat', 'hacksquat', 'legpress', 'legext']) },
+    { k: 'quad2', cat: 'Quads · isolation', kind: 'iso', sets: 3, ss: 'B', pool: physPool(['legext', 'slegext'], ['legext', 'slegext'], ['legext', 'slegext'], ['legext', 'slegext']) },
+    { k: 'ham1', cat: 'Hamstring curl', kind: 'iso', sets: 3, ss: 'B', keep: true, pool: physPool(['legcurl', 'lyingcurl'], ['legcurl', 'lyingcurl'], ['legcurl', 'lyingcurl'], ['legcurl', 'lyingcurl']) },
+    { k: 'hinge', cat: 'Hips · hinge', kind: 'comp', sets: 3, ss: 'A', pool: physPool(['backext', 'hipthrust', 'gbridge'], ['rdl', 'backext', 'gbridge'], ['hipthrust', 'pullthrough', 'slhipthrust', 'gbridge'], ['rdl', 'hipthrust', 'gbridge']) },
+    { k: 'calf', cat: 'Calves', kind: 'iso', sets: 3, ss: 'C', keep: true, pool: physPool(['calfseat', 'lpcalf', 'slcalf'], ['lpcalf', 'slcalf', 'calfseat'], ['calfseat', 'slcalf', 'lpcalf'], ['calfstand', 'lpcalf', 'calfseat']) },
+    { k: 'abd', cat: 'Outer hip', kind: 'rehab', sets: 2, ss: 'C', pool: physPool(['hipabd', 'sideplank'], ['hipabd', 'sideplank'], ['hipabd', 'sideplank'], ['hipabd', 'sideplank']) },
+    { k: 'add', cat: 'Groin rebuild', kind: 'rehab', sets: 3, ss: 'D', pool: physPool(['adductor', 'copenshort', 'addsqueeze'], ['copen', 'copenshort', 'addsqueeze'], ['adductor', 'copenshort', 'addsqueeze'], ['copen', 'copenshort', 'addsqueeze']) },
+    { k: 'core1', cat: 'Trunk', kind: 'core', sets: 2, ss: 'D', pool: physPool(['pallof', 'deadbug', 'plank'], ['cablecrunch', 'deadbug', 'plank'], ['reversecrunch', 'plank', 'deadbug'], ['cablecrunch', 'pallof', 'plank']) },
+  ] },
+  physCBB: { title: 'Chest & Back B', short: 'Chest & Back B', note: 'A flat press and pulldowns lead; upper chest, a second row, side delts and abs.', focus: 'upper', slots: [
+    { k: 'press3', cat: 'Flat press', kind: 'comp', sets: 3, ss: 'A', pri: true, anchor: true, pool: physPool(['dbbench', 'machpress', 'incmach'], ['dbbench', 'machpress', 'incmach'], ['dbbench', 'incmach', 'machpress'], ['incline', 'incmach', 'machpress']) },
+    { k: 'pull2', cat: 'Lat pulldown', kind: 'comp', sets: 3, ss: 'A', pri: true, anchor: true, pool: physPool(['latpull', 'ngpulldown', 'incrow'], ['latpull', 'ngpulldown', 'incrow'], ['ngpulldown', 'latpull', 'sealrow'], ['latpull', 'ngpulldown', 'sealrow']) },
+    { k: 'press4', cat: 'Upper-chest press', kind: 'comp', sets: 3, ss: 'B', pool: physPool(['incmach', 'pushup', 'machpress'], ['pushup', 'incmach', 'machpress'], ['pushup', 'incmach', 'machpress'], ['incmach', 'dbbench', 'machpress']) },
+    { k: 'row2', cat: 'Row', kind: 'comp', sets: 3, ss: 'B', pool: physPool(['incrow', 'sealrow', 'csrow'], ['sacablerow', 'incrow', 'sealrow'], ['cablerow', 'incrow', 'sealrow'], ['dbrow', 'sealrow', 'incrow']) },
+    { k: 'fly2', cat: 'Chest fly', kind: 'iso', sets: 2, ss: 'C', pri: true, pool: physPool(['lowcablefly', 'pecdeck'], ['lowcablefly', 'pecdeck'], ['lowcablefly', 'pecdeck'], ['lowcablefly', 'pecdeck']) },
+    { k: 'side2', cat: 'Side delts', kind: 'iso', sets: 3, ss: 'C', pool: physPool(['latraise', 'machlatraise', 'cablelatraise'], ['latraise', 'machlatraise', 'cablelatraise'], ['cablelatraise', 'latraise', 'machlatraise'], ['machlatraise', 'latraise', 'cablelatraise']) },
+    { k: 'abs1', cat: 'Abs', kind: 'core', sets: 2, ss: 'D', pool: physPool(['deadbug', 'plank', 'pallof'], ['reversecrunch', 'deadbug', 'plank'], ['cablecrunch', 'plank', 'deadbug'], ['hangraise', 'cablecrunch', 'plank']) },
+  ] },
+  physAS: { title: 'Arms & Delts', short: 'Arms & Delts', note: 'The pump day: curls and triceps lead, then side and rear delts, forearms and abs.', focus: 'upper', slots: [
+    { k: 'bi3', cat: 'Biceps · main', kind: 'iso', sets: 3, ss: 'A', pri: true, anchor: true, pool: physPool(['bbcurl', 'dbcurl', 'cablecurl'], ['bayesiancurl', 'dbcurl', 'cablecurl'], ['spidercurl', 'cablecurl', 'dbcurl'], ['bbcurl', 'dbcurl', 'cablecurl']) },
+    { k: 'tri3', cat: 'Triceps · main', kind: 'iso', sets: 3, ss: 'A', pri: true, anchor: true, pool: physPool(['skullcrusher', 'machdip', 'pushdown'], ['ropeext', 'skullcrusher', 'pushdown'], ['ropeext', 'skullcrusher', 'pushdown'], ['closegrip', 'machdip', 'skullcrusher', 'pushdown']) },
+    { k: 'side3', cat: 'Side delts', kind: 'iso', sets: 3, ss: 'B', pri: true, pool: physPool(['machlatraise', 'cablelatraise', 'latraise'], ['machlatraise', 'latraise', 'cablelatraise'], ['latraise', 'machlatraise', 'cablelatraise'], ['cablelatraise', 'latraise', 'machlatraise']) },
+    { k: 'rear3', cat: 'Rear delts', kind: 'iso', sets: 3, ss: 'B', pool: physPool(['cablereardelt', 'facepull', 'revpec'], ['revpec', 'facepull', 'cablereardelt'], ['facepull', 'cablereardelt', 'revpec'], ['facepull', 'revpec', 'cablereardelt']) },
+    { k: 'bi4', cat: 'Biceps · second', kind: 'iso', sets: 2, ss: 'C', pool: physPool(['cablecurl', 'hammercurl', 'concurl'], ['preachercurl', 'spidercurl', 'cablecurl'], ['hammercurl', 'dbcurl', 'concurl'], ['hammercurl', 'cablecurl', 'concurl']) },
+    { k: 'tri4', cat: 'Triceps · second', kind: 'iso', sets: 2, ss: 'C', pool: physPool(['machdip', 'pushdown', 'kickback'], ['pushdown', 'machdip', 'kickback'], ['pushdown', 'kickback', 'machdip'], ['ropeext', 'pushdown', 'kickback']) },
+    { k: 'fore', cat: 'Forearms', kind: 'iso', sets: 2, ss: 'D', pool: physPool(['revcurl', 'hammercurl', 'concurl'], ['revcurl', 'hammercurl', 'concurl'], ['revcurl', 'hammercurl', 'concurl'], ['revcurl', 'hammercurl', 'concurl']) },
+    { k: 'abs2', cat: 'Abs', kind: 'core', sets: 2, ss: 'D', pool: physPool(['plank', 'pallof', 'deadbug'], ['cablecrunch', 'plank', 'deadbug'], ['reversecrunch', 'deadbug', 'plank'], ['cablecrunch', 'pallof', 'plank']) },
+  ] },
+};
+const PHYS_ORDER = ['physCBA', 'physSA', 'physLegs', 'physCBB', 'physAS'];
+/* Mon … Sun. Legs sit between the two pairs of upper days; the two days off
+   the weights are the cardio days. */
+const PHYS_LAYOUT = ['physCBA', 'physSA', 'physLegs', 'z2', 'physCBB', 'physAS', 'walk'];
+/* Everything a slot could ever resolve to, this theme's order first. */
+function physSlotOptions(slot, themeKey) {
+  const out = [];
+  const add = id => { if (!out.includes(id)) out.push(id); };
+  if (themeKey && slot.pool[themeKey]) slot.pool[themeKey].forEach(add);
+  for (const t of PHYS_THEMES) (slot.pool[t.key] || []).forEach(add);
+  return out;
+}
+
+/* Where a date sits in the programme. Null before it starts; it does not end
+   — the themes simply keep cycling — so a session opened after the calendar
+   runs out still materialises. */
+function physWhere(dateISO) {
+  if (!dateISO || dateISO < PHYS_START) return null;
+  const wk = weeksSince(PHYS_START, dateISO);
+  const block = Math.floor(wk / PHYS_BLOCK_WEEKS);
+  const week = (wk % PHYS_BLOCK_WEEKS) + 1;
+  const start = dadd(PHYS_START, block * PHYS_BLOCK_WEEKS * 7);
+  return {
+    n: wk + 1, block, week, cycle: Math.floor(block / PHYS_THEMES.length),
+    theme: PHYS_THEMES[block % PHYS_THEMES.length], arc: PHYS_ARC[week - 1],
+    start, end: dadd(start, PHYS_BLOCK_WEEKS * 7 - 1),
+  };
+}
+function physPhaseLabel(w) { return `Physique — block ${w.block + 1} · ${w.theme.name} · week ${w.week}`; }
+function isPhysTpl(tplId) { return !!PHYS_SESSIONS[tplId]; }
+
+/* Turn a session's slots into real exercises for a date.
+   picks: { [block]: { 'tplId.slot': exId } } — the athlete's own choice for
+          this block. Honoured only while the status allows it.
+   opts:  { injuries, recover, noTech }
+   Returns the shape every template has — { title, est, items } — where each
+   item is [exId, sets, bottomOfRange, meta]. The fourth element carries
+   what the legacy three never needed: the range, the superset letter, the
+   rest, the technique and what else the slot could have been. */
+function materializePhys(tplId, dateISO, picks, opts) {
+  const sess = PHYS_SESSIONS[tplId];
+  if (!sess) return null;
+  opts = opts || {};
+  const inj = physInj(opts.injuries);
+  const w = physWhere(dateISO) || physWhere(PHYS_START);
+  const theme = w.theme;
+  const blockPicks = (picks && picks[w.block]) || {};
+  const used = new Set();
+  const items = [], dropped = [];
+  for (const sl of sess.slots) {
+    const themed = sl.pool[theme.key] || [];
+    const all = physSlotOptions(sl, theme.key);
+    const ok = id => physAllowed(id, inj) && !used.has(id) && !!EXERCISES[id];
+    let cands = themed.filter(ok), fellBack = false;
+    if (!cands.length) { cands = all.filter(ok); fellBack = true; }
+    if (!cands.length) { dropped.push(sl.cat); continue; }
+    const pick = blockPicks[tplId + '.' + sl.k];
+    const first = themed[0];
+    const exId = (pick && all.includes(pick) && ok(pick)) ? pick : (fellBack ? cands[0] : cands[w.cycle % cands.length]);
+    used.add(exId);
+    const ex = EXERCISES[exId];
+    const range = physRange(exId, sl.kind, theme);
+    let sets = sl.sets + (w.week >= 3 && sl.pri ? 1 : 0);
+    if (opts.recover) sets = Math.max(1, Math.ceil(sets / 2));
+    const loadable = ex.mode === 'reps';
+    let tech = null;
+    if (!opts.recover && !opts.noTech) {
+      if (w.week === PHYS_BLOCK_WEEKS && sl.anchor && loadable) tech = 'amrap';
+      else if (theme.tech === 'tempo' && loadable) tech = 'tempo';
+      else if (theme.tech === 'lp' && w.week >= 2 && sl.kind === 'iso' && PHYS_LP.has(exId) && !physTouches(exId, inj).length) tech = 'lp';
+      else if (theme.tech === 'myo' && w.week >= 2 && sl.kind === 'iso' && loadable) tech = 'myo';
+    } else if (theme.tech === 'tempo' && loadable) tech = 'tempo';
+    items.push([exId, sets, range[0], {
+      slot: tplId + '.' + sl.k, cat: sl.cat, kind: sl.kind, range, ss: theme.pairs.includes(sl.ss) ? sl.ss : null,
+      rest: (theme.rest[sl.kind] || (sl.kind === 'rehab' ? 45 : theme.rest.iso)), solo: (theme.rest[sl.kind] || (sl.kind === 'rehab' ? 45 : theme.rest.iso)),
+      tech, anchor: !!sl.anchor, pri: !!sl.pri, base: opts.recover ? sets : sl.sets, keep: !!sl.keep,
+      /* `sub` says why this is not the block's first choice, when it is not —
+         the session view shows it, so a protected joint never reads as the
+         app picking a lesser exercise for no reason. */
+      sub: (exId !== first && pick !== exId) ? physBlockedBy(first, inj) : [],
+      first, options: all,
+    }]);
+  }
+  /* A superset needs both halves. If a slot was dropped, or a cap later
+     removes one, the survivor is a straight set. */
+  const count = {};
+  for (const it of items) if (it[3].ss) count[it[3].ss] = (count[it[3].ss] || 0) + 1;
+  for (const it of items) {
+    if (it[3].ss && count[it[3].ss] !== 2) it[3].ss = null;
+    /* The pair's rest is set by its bigger half: two compounds alternating
+       need longer than a curl and a pushdown. */
+    if (it[3].ss) it[3].rest = theme.pairRest[items.some(o => o[3].ss === it[3].ss && o[3].kind === 'comp') ? 'comp' : 'iso'];
+  }
+  /* The 40-minute cap (Dan, 28 Nov: "about 45 minutes max — it tends to
+     feel like a drag"). Lifting stops at 40 so the 5-minute warm-up still
+     lands inside 45. When a session runs over, sets come off where they cost
+     least: the last non-priority accessory first (never below two sets),
+     then the extra week-3/4 set on priority lifts. The main lifts and the
+     groin and hip rehab are never touched. */
+  physCapItems(items, PHYS_MAX_MINS);
+  return {
+    title: sess.title, est: physEstMins(items), items, style: null, dropped,
+    phys: { block: w.block, week: w.week, theme: theme.key, themeName: theme.name, arc: w.arc.key, arcName: w.arc.name, rir: w.arc.rir.slice(), recover: !!opts.recover },
+  };
+}
+/* Minutes for a materialised session. A straight set costs its work plus its
+   rest; a superset pays one rest for the pair plus the walk between. */
+const PHYS_SET_SECS = 40, PHYS_SETUP_SECS = 75, PHYS_RAMP_SECS = 120;
+const PHYS_MAX_MINS = 40;
+function physCapItems(items, cap) {
+  const passes = [
+    it => !it[3].anchor && !it[3].pri && !it[3].keep && it[3].kind !== 'rehab' && it[1] > 2,    // plain accessories, down to two sets (calves are the only calf work of the week: kept)
+    it => !it[3].anchor && it[3].pri && it[1] > it[3].base,                       // the week-3/4 bonus set on priority accessories
+    it => it[3].anchor && it[1] > it[3].base,                                     // the bonus set on the main lifts, last of all
+    it => it[3].kind === 'rehab' && it[1] > 2,                                   // only reached once the joints are clear and the work is insurance, not rehab
+  ];
+  for (const ok of passes) {
+    let guard = 60;
+    while (physEstMins(items) > cap && guard--) {
+      let hit = null;
+      for (let i = items.length - 1; i >= 0 && !hit; i--) if (ok(items[i])) hit = items[i];
+      if (!hit) break;
+      hit[1] -= 1;
+    }
+  }
+  return items;
+}
+function physEstMins(items) {
+  let secs = 0, ramped = false;
+  for (const [exId, sets, , m] of items) {
+    const ex = EXERCISES[exId] || {};
+    const hold = ex.mode === 'time' ? ((m && m.range ? m.range[1] : 30) * (ex.perSide ? 2 : 1)) : PHYS_SET_SECS;
+    const rest = m && m.ss ? (m.rest / 2 + PHYS_PAIR_GAP) : (m ? m.rest : (ex.rest || 60));
+    /* Ramp-up sets for the first compound only: by the second the joints
+       and the muscles are warm, and one light set is all it takes. */
+    const ramp = ex.wu && m && m.kind === 'comp' ? (ramped ? PHYS_RAMP_SECS / 3 : PHYS_RAMP_SECS) : 0;
+    if (ramp) ramped = true;
+    secs += PHYS_SETUP_SECS + ramp + sets * (hold + rest);
+  }
+  return Math.max(1, Math.round(secs / 60));
+}
+/* Static `items` for the TEMPLATES registry — block 1, nothing flagged — so
+   every legacy reader that looks a template up by id (titles, estimates,
+   isLowerTpl, the catalogue) finds the usual shape. Anything that needs the
+   real session goes through materializeTemplate(). */
+for (const id of PHYS_ORDER) {
+  const m = materializePhys(id, PHYS_START, null, null);
+  TEMPLATES[id] = { title: PHYS_SESSIONS[id].title, phys: true, est: m.est, items: m.items.map(i => [i[0], i[1], i[2]]) };
+}
+
+/* =====================================================================
+   DOUBLE PROGRESSION
+   =====================================================================
+   The rule, in one line: add reps until the first set reaches the top of
+   the range with every set still inside it, then add weight and start
+   again at the bottom.
+
+   Why the FIRST set and not every set. Sets taken a rep or two from
+   failure fall away — 12, 10, 9 is what an honest three sets looks like —
+   so "every set at the top" can only be met by coasting the first one,
+   which is the opposite of what [P2] asks for. In a nine-week simulation
+   of a lifter adding a rep a week that rule never moved a single weight.
+   First set at the top, last set no lower than the bottom, is the version
+   that is both honest effort and reachable about once a block.
+
+   Why this replaced the RPE ladder for these sessions. nextPrescription()
+   holds the reps fixed and moves the load by a percentage, rounded to a
+   0.5-1 kg step. That is right for a barbell in a strength phase. It is
+   wrong for most of what a physique programme uses: dumbbells jump 2-2.5 kg,
+   machine stacks 5, and "add 0.5 kg to the lateral raise" is an instruction
+   nobody can carry out. With a range, most weeks progress is a rep — always
+   available — and the load only moves when a whole increment has been
+   earned. RPE is still logged and still read: it says how hard the reps
+   were, it no longer decides the weight.
+
+   incr: the gym's real jumps, { barbell, dumbbell, dumbbellLight, machine,
+   cable, plate } in kg — ST.settings.incr over PHYS_INC.
+   history: [{ date, sets:[{weight,reps,rpe,failed}], range?, tplReps? }]
+   o: { range:[lo,hi], sets, arc, recover, incr, date, wasBlocked } — date is
+      the session's own date and wasBlocked whether a joint kept the lift off
+      the plan since it was last done; both only feed physLayoff()
+   Returns { weight, reps, targets, reason, warn, phase, target, range, move }
+   where `targets` is the rep goal per set, `target` is the RPE band for the
+   week, and `move` is 'up' | 'down' | 'same' | 'new' | 'rescale' | 'return'. */
+const PHYS_INC = { barbell: 2.5, dumbbell: 2.5, dumbbellLight: 1, machine: 5, cable: 2.5, plate: 2.5 };
+/* When the next weight is a big step. A 2.5 kg dumbbell jump from 30 kg is
+   8%; the same jump on a 7.5 kg face pull is a third. So before a jump of
+   more than 12% the reps have to go two past the top of the range, and
+   before one of more than 25%, five past — and after any such jump the
+   first sessions at the new weight are EXPECTED to land under the range.
+   That is not a miss, and the engine must not answer it by dropping the
+   weight again (see the `justJumped` rule in physPrescription). */
+const PHYS_BIG_JUMP = 0.12, PHYS_HUGE_JUMP = 0.25;
+/* HOW MANY REPS BEFORE THE JUMP (audited 28 Nov). The question the rule has
+   to answer is not "is the jump big?" but "after it, will the first set
+   still land in the range?". Epley (the relation the rescale and the charts
+   already use) answers it directly: from weight w at n reps, the same
+   effort at w2 gives about 30·(w·(1+n/30)/w2 − 1) reps. So the reps needed
+   on the first set at w to land on the bottom of the range at w2 are
+   30·(w2/w)·(1 + lo/30) − 30, never fewer than the top of the range, and at
+   most five past it. Past that cap the step is simply too coarse for the
+   lift (a 5 kg pin on a 10 kg raise is +50%); the first sessions then land
+   under the range by design and the hold-and-climb rule takes over.
+   The old rule (+2 past the top over a 12% jump, +5 over 25%) left curls,
+   raises, pushdowns and face pulls 3–5 reps under a 12–15 range after
+   almost every jump. */
+const PHYS_MAX_OVER = 5;
+function physJumpNeed(w, w2, lo, hi) {
+  const repsAt = (n, a, b) => 30 * (a * (1 + n / 30) / b - 1);
+  if (!(w > 0) || !(w2 > w)) return { need: hi, expect: hi };
+  const n = Math.ceil(30 * (w2 / w) * (1 + lo / 30) - 30 - 0.5);   // within half a rep of the range counts as in it
+  const need = Math.max(hi, Math.min(hi + PHYS_MAX_OVER, n));
+  return { need, expect: Math.round(repsAt(need, w, w2)) };
+}
+function physOvershoot(inc, weight, lo, hi) {
+  if (lo != null && hi != null) return physJumpNeed(weight, physStepUp(weight, inc), lo, hi).need - hi;
+  if (!(weight > 0)) return 0;
+  const j = inc / weight;
+  return j > PHYS_HUGE_JUMP ? 5 : j > PHYS_BIG_JUMP ? 2 : 0;
+}
+function physInc(exId, weight, incr) {
+  const I = Object.assign({}, PHYS_INC, incr || {});
+  const eq = (EXERCISES[exId] || {}).equip || [];
+  if (eq.includes('barbell')) return I.barbell;
+  if (eq.includes('machine')) return I.machine;
+  if (eq.includes('cable')) return I.cable;
+  if (eq.includes('dumbbell')) return weight != null && weight < 10 ? Math.min(I.dumbbell, I.dumbbellLight) : I.dumbbell;
+  return I.plate;
+}
+/* COMING BACK TO A LIFT A JOINT KEPT OFF THE MENU. The leg press, the RDL,
+   the squat: when the back or groin steps down a status they return, and
+   they must not return where they stopped — the last logged session of a
+   lift like that may be the one that hurt. So after six weeks or more away
+   it comes in below its old number and climbs: 85% for a lift rated 1 on
+   the back or groin, 70% for anything rated 2 on any joint. Double
+   progression then brings it back a step at a time, which is the graded
+   return a physio would ask for anyway.
+   Deliberately NOT applied to lifts rated 0: an exercise that was simply
+   rotated out for a block was not rested — the muscle was trained every
+   week by its neighbours — and knocking 15% off it would undo the block. */
+/* Six weeks, not four: a lift that sat out ONE block comes back 28-35 days
+   after its last session, and that is rotation, not a lay-off. */
+const PHYS_LAYOFF_DAYS = 42;
+/* wasBlocked: whether the joint status actually ruled this exercise out at
+   some point since it was last done. The app knows (it keeps the status
+   history) and passes true or false; false means the lift was only rotated
+   out and no haircut applies, however long ago. Left undefined — a caller
+   with no history, the tests — the rating alone decides. */
+function physLayoff(exId, lastISO, nowISO, wasBlocked) {
+  if (wasBlocked === false) return null;
+  if (!lastISO || !nowISO || !/^\d{4}-\d\d-\d\d$/.test(lastISO) || !/^\d{4}-\d\d-\d\d$/.test(nowISO)) return null;
+  const gap = Math.round((Date.UTC(+nowISO.slice(0, 4), +nowISO.slice(5, 7) - 1, +nowISO.slice(8, 10)) - Date.UTC(+lastISO.slice(0, 4), +lastISO.slice(5, 7) - 1, +lastISO.slice(8, 10))) / 86400000);
+  if (gap < PHYS_LAYOFF_DAYS) return null;
+  const r = physRisk(exId);
+  const lvl = Math.max(r[0], r[1], r[2] >= 2 ? 2 : 0);
+  if (!lvl) return null;
+  return { weeks: Math.round(gap / 7), factor: lvl >= 2 ? 0.7 : 0.85 };
+}
+/* log: [{ date, inj }] — the joint status each time it changed, oldest
+   first. True when any status in force from sinceISO onward ruled exId
+   out. The status in force AT sinceISO is the last one logged on or before
+   it — or the first one ever logged, since before the log began the joints
+   were, if anything, worse. Pure. */
+function physWasBlocked(exId, log, sinceISO) {
+  const L = (log || []).filter(e => e && e.date && e.inj).slice().sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0));
+  if (!L.length) return false;
+  let start = 0;
+  for (let i = 0; i < L.length; i++) if (L[i].date <= sinceISO) start = i;
+  for (let i = start; i < L.length; i++) if (!physAllowed(exId, L[i].inj)) return true;
+  return false;
+}
+/* The next weight up or down ON THE GRID. A logged weight can be off it —
+   46.5 kg on a 5 kg stack is in this athlete's history — so the step lands
+   on the nearest grid point in that direction rather than adding a whole
+   increment to a number the equipment does not have: 46.5 → 50, not 51.5. */
+function physStepUp(w, inc) { const g = Math.floor((w + inc) / inc + 1e-9) * inc; return Math.round((g > w ? g : w + inc) * 100) / 100; }
+function physStepDown(w, inc) { const g = Math.ceil((w - inc) / inc - 1e-9) * inc; return Math.max(0, Math.round((g < w ? g : w - inc) * 100) / 100); }
+function physPrescription(exId, history, o) {
+  const ex = EXERCISES[exId] || {};
+  o = o || {};
+  const lo = o.range[0], hi = o.range[1];
+  const nSets = Math.max(1, o.sets || 3);
+  const arc = PHYS_ARC.find(a => a.key === o.arc) || PHYS_ARC[1];
+  const rir = o.recover ? [3, 4] : arc.rir;
+  const target = ex.rpe ? [10 - rir[1], 10 - rir[0]] : null;
+  const loaded = ex.mode === 'reps' || ex.mode === 'carry';
+  const unit = ex.mode === 'time' ? ' s' : '';
+  const mid = lo + Math.round((hi - lo) / 2);
+  const phase = o.recover ? 'physDeload' : 'phys';
+  let layoff = null;   // set once the last session is known; applied to whatever the rules below decide
+  const out = (weight, targets, reason, move, warn) => {
+    if (layoff && weight != null && weight > 0 && move !== 'new') {
+      const inc0 = physInc(exId, weight, o.incr);
+      const w = Math.max(inc0, roundToStep(weight * layoff.factor, inc0));
+      if (w < weight) {
+        const tg = targets.map(() => mid);
+        return { weight: w, reps: tg[0], targets: tg, phase, target, range: [lo, hi], move: 'return', warn: null,
+          reason: `${layoff.weeks} weeks since you last did this, and it was off the plan for a joint — so it comes back at ${w} kg, about ${Math.round(layoff.factor * 100)}% of where it would have been, and climbs from there. Any pain, stop and swap it. ${o.recover ? 'Recovery week — stop well short.' : 'Stop with 2–3 reps left today.'}` };
+      }
+    }
+    return { weight, reps: targets[0], targets, reason, warn: warn || null, phase, target, range: [lo, hi], move };
+  };
+  const fill = v => Array.from({ length: nSets }, () => v);
+  const effort = o.recover ? 'Recovery week — stop well short.' : `Stop with ${rir[0] === rir[1] ? rir[0] : rir[0] + '–' + rir[1]} rep${rir[1] === 1 ? '' : 's'} left.`;
+
+  const prior = (history || []).filter(h => (h.sets || []).some(s => s.reps > 0));
+  if (!prior.length) {
+    const firstGo = Math.max(lo, hi - 2);
+    return out(null, fill(loaded ? firstGo : mid), loaded
+      ? `First time. Pick a weight you could do about ${hi} times and stop at ${firstGo} — today is for finding it.`
+      : ex.mode === 'time' ? `First time. Hold for ${lo}–${hi} seconds with good form; stop when it slips.`
+      : `First time. Aim for ${lo}–${hi} clean reps and stop a couple short.`, 'new');
+  }
+  const last = prior[prior.length - 1];
+  layoff = physLayoff(exId, last.date, o.date, o.wasBlocked);
+  const worked = last.sets.filter(s => s.reps > 0);
+  const topW = loaded ? Math.max(...worked.map(s => s.weight || 0)) : 0;
+  const atTop = loaded ? worked.filter(s => (s.weight || 0) === topW) : worked;
+  const reps = atTop.map(s => s.reps);
+  const inc = physInc(exId, topW, o.incr);
+  const lastRange = Array.isArray(last.range) ? last.range : (last.tplReps > 0 && (last.tplReps < lo || last.tplReps > hi) ? [last.tplReps, last.tplReps] : null);
+  const moved = lastRange && (lastRange[0] !== lo || lastRange[1] !== hi);
+
+  if (o.recover) {
+    return out(loaded ? topW : null, fill(lo), `Recovery week: ${loaded ? 'same weight, ' : ''}half the sets, ${lo}${unit} and done. Nothing to prove this week.`, 'same');
+  }
+  /* The range moved under the lift — a new block. Carry the strength across
+     by the same Epley relation the charts use, so the first set of the new
+     range is about as hard as the last set of the old one was, and say so:
+     an unexplained change of weight is how people stop trusting the number. */
+  if (moved && loaded && topW > 0) {
+    const rpes = atTop.filter(s => s.rpe != null).map(s => s.rpe);
+    const rirLast = rpes.length ? Math.max(0, 10 - meanOf(rpes)) : 2;
+    const best = Math.max(...reps);
+    const e1 = topW * (1 + Math.min(best + rirLast, 25) / 30);
+    let wNew = roundToStep(e1 / (1 + (mid + rir[1]) / 30), inc);
+    if (wNew <= 0) wNew = inc;
+    return out(wNew, fill(mid), `New block, new range (${lastRange[0] === lastRange[1] ? lastRange[0] : lastRange[0] + '–' + lastRange[1]} → ${lo}–${hi}). Weight rescaled from ${topW} kg so it is about as hard as before — adjust on the first set if it is not. ${effort}`, 'rescale');
+  }
+  if (moved && !loaded) return out(null, fill(mid), `New range this block: ${lo}–${hi}${unit}. ${effort}`, 'rescale');
+
+  const nextW = loaded ? physStepUp(topW, inc) : null;
+  const jump = loaded && topW > 0 ? physJumpNeed(topW, nextW, lo, hi) : { need: hi, expect: lo };
+  const over = jump.need - hi;
+  const bigJump = over > 0;
+  const need = jump.need;
+  const prevS = prior[prior.length - 2];
+  const prevTop = prevS && loaded ? Math.max(...prevS.sets.filter(x => x.reps > 0).map(x => x.weight || 0)) : null;
+  const justJumped = loaded && prevTop != null && prevTop < topW;
+  const enough = reps.length >= Math.min(2, nSets);
+  /* `allTop` is the name the rest of this function grew up with; since the
+     first-set rule it means "ready to move up". For a hold or a bodyweight
+     move there is no weight to move, so there it still means every set. */
+  const allTop = enough && (loaded ? (reps[0] >= need && reps.every(r => r >= lo)) : reps.every(r => r >= need));
+  const txt = reps.join(' · ');
+  const at = loaded ? (topW > 0 ? ' at ' + topW + ' kg' : ' at bodyweight') : unit;
+  if (allTop && loaded) {
+    /* Every set at the top AND it was easy (RPE 7 or under on average): the
+       weight is clearly too light — typical of a lift coming back from a
+       lay-off — so take two steps rather than spend a month on one a week.
+       Never when a single step is already a big one. */
+    const rp = atTop.filter(x => x.rpe != null).map(x => x.rpe);
+    /* Two steps only if Epley says the first set would still land in the
+       range at the second step, counting the reps that were left in the
+       tank (10 − RPE) and leaving the ones this week asks for. */
+    const w2s = physStepUp(physStepUp(topW, inc), inc);
+    const inTank = rp.length ? 10 - meanOf(rp) : 0;
+    const e1 = topW * (1 + Math.min(reps[0] + inTank, 30) / 30);
+    const at2 = 30 * (e1 / w2s - 1) - rir[0];
+    const easy = !over && rp.length === atTop.length && rp.length > 0 && meanOf(rp) <= 7 && at2 >= lo;
+    if (easy) {
+      const w2 = physStepUp(physStepUp(topW, inc), inc);
+      return out(w2, fill(lo), `${need} on the first set${at}, every set in the range, and it was easy (RPE ${meanOf(rp).toFixed(1).replace(/\.0$/, '')}) — two steps up, to ${w2} kg. Get ${lo} or more on each set. ${effort}`, 'up');
+    }
+    const w = nextW;
+    return out(w, fill(Math.max(1, Math.min(lo, jump.expect))), jump.expect < lo
+      ? `${reps[0]} on the first set${at} with every set in the range — up to ${w} kg. That is a big step for this lift: expect about ${Math.max(1, jump.expect)} on the first set and build back up into the range; that is the plan, not a miss. ${effort}`
+      : `${reps[0]} on the first set${at} with every set in the range — up to ${w} kg. Expect about ${jump.expect} on the first set; ${lo} or more on each set and build back up. ${effort}`, 'up');
+  }
+  if (allTop) {
+    return out(null, fill(hi), ex.mode === 'time'
+      ? `Top of the range on every set (${txt} s). Hold ${hi} s again and make it harder: longer lever, slower breathing, more squeeze.`
+      : `Top of the range on every set (${txt}). Match it with a three-second lowering, or hold a plate or dumbbell to add load.`, 'same');
+  }
+  if (justJumped && reps.length && reps[0] < lo) {
+    /* New weight last time and under the range, as expected. Hold and add
+       reps — dropping back would just repeat the jump for ever. */
+    const tg = [];
+    for (let i = 0; i < nSets; i++) tg.push((reps[Math.min(i, reps.length - 1)] || 1) + (i === 0 ? 1 : 0));
+    return out(topW, tg, `New weight last time: ${txt}${at}. Stay here and add a rep — it climbs back into the ${lo}–${hi} range from below. ${effort}`, 'same');
+  }
+  /* Still under the range a session or more after a jump, but the reps are
+     going UP: that is the climb back working. Hold. */
+  const sumN = (a, n) => a.slice(0, n).reduce((x, y) => x + y, 0);
+  const prevAtTop = prevS && prevTop === topW ? prevS.sets.filter(x => x.reps > 0 && (x.weight || 0) === topW).map(x => x.reps) : null;
+  const climbing = !!prevAtTop && prevAtTop.length > 0 && sumN(reps, Math.min(reps.length, prevAtTop.length)) > sumN(prevAtTop, Math.min(reps.length, prevAtTop.length));
+  if (loaded && topW > 0 && reps.length && reps[0] < lo - 1 && climbing) {
+    const tg = [];
+    for (let i = 0; i < nSets; i++) tg.push((reps[Math.min(i, reps.length - 1)] || 1) + (i === 0 ? 1 : 0));
+    return out(topW, tg, `Under the range but climbing: ${txt}${at}. Stay here and add a rep. ${effort}`, 'same');
+  }
+  if (loaded && topW > 0 && reps.length && reps[0] < lo - 1) {
+    const w = physStepDown(topW, inc);
+    return out(w, fill(lo), `Only ${reps[0]} on the first set at ${topW} kg — under the ${lo}–${hi} range. Down to ${w} kg to get the reps. ${effort}`, 'down');
+  }
+  /* Same weight, beat the reps. Loaded lifts: one more on the first set until
+     it reaches the top; once it has, any set under the bottom of the range
+     is asked to reach it — that is all that stands between here and the
+     next weight. Holds and bodyweight: one more on the first set not yet at
+     the top. A set that did not exist last time takes the last set's number. */
+  const targets = [];
+  for (let i = 0; i < nSets; i++) targets.push(Math.min(need, reps[Math.min(i, reps.length - 1)] != null ? reps[Math.min(i, reps.length - 1)] : lo));
+  /* Week 1 of a block asks for one more rep like any other week — unless the
+     last time was in the previous block, i.e. the peak week taken to
+     failure. Matching that with 2–3 reps in hand is already a step up in
+     quality, and the only planned week that is not "one more rep". */
+  const wNow = o.date ? physWhere(o.date) : null;
+  const calibrating = arc.key === 'calibrate' && !!wNow && last.date < wNow.start;
+  const bump = ex.mode === 'time' ? 5 : 1;   // a hold progresses in fives, not single seconds
+  if (!calibrating) {
+    if (loaded && targets[0] >= need) { for (let i = 1; i < targets.length; i++) if (targets[i] < lo) targets[i] = lo; }
+    else {
+      const i = loaded ? 0 : targets.findIndex(r => r < need);
+      if (i !== -1 && targets[i] < need) targets[i] = Math.min(need, targets[i] + bump);
+    }
+  }
+  let warn = null;
+  const prev = prior[prior.length - 2];
+  if (prev && loaded) {
+    const pTop = Math.max(...prev.sets.filter(s => s.reps > 0).map(s => s.weight || 0));
+    const pReps = prev.sets.filter(s => s.reps > 0 && (s.weight || 0) === pTop).map(s => s.reps);
+    const n = Math.min(pReps.length, reps.length);
+    const sum = a => a.slice(0, n).reduce((x, y) => x + y, 0);
+    if (n && pTop === topW && sum(reps) <= sum(pReps) - 2) warn = 'Reps dipped against the time before at this weight. Usually a short night, not lost strength — if it keeps happening the app will suggest a recovery week.';
+  }
+  const goal = bigJump
+    ? `${need} on the first set with every set at ${lo} or more moves the weight up (${over} past the top, because the next step is a big one for this lift)`
+    : `${hi} on the first set with every set at ${lo} or more moves the weight up`;
+  const beat = ex.mode === 'time' ? `Add five seconds to a set — ${hi} s on every set is the top of the range.`
+    : !loaded ? `Beat it by a rep anywhere — ${hi} on every set is the top of the range.`
+    : `Beat it by a rep — ${goal}.`;
+  return out(loaded ? topW : null, targets, calibrating
+    ? `Last time ${txt}${at} — the hardest week of the last block, taken to the limit. Match it with ${rir[0]}–${rir[1]} reps in hand: same reps, less strain, which is progress too. Next week it is one more rep again.`
+    : `Last time ${txt}${at}. ${beat} ${effort}`, calibrating ? 'match' : 'same', warn);
+}
+
+/* =====================================================================
+   TODAY'S GUIDANCE — sleep, energy and the three joints
+   =====================================================================
+   The old readiness check asked for soreness and fatigue out of five and
+   answered "you're recovered, push today" on almost every day it was asked,
+   including the fortnight this athlete's HRV sat a fifth under baseline and
+   his back went. It was reading the wrong things.
+
+   What actually changes a session for him is how much he slept [P9] and
+   whether one of three joints is complaining. So the check-in asks those,
+   and each answer maps to something concrete:
+
+     sleep under 5 h      → about 60% of the sets, same weights, no finishers
+     sleep 5-6 h          → one set off every exercise, same weights
+     flat energy          → at least the one-set trim
+     a joint that is sore → that joint is treated as Protect for today, so
+                            the session is rebuilt around it before it starts
+     a joint that hurts   → as above, and the session that loads it most is
+                            the one to move
+
+   Weights are never cut for tiredness. One bad night barely moves strength;
+   it is volume that recovery cannot pay for [P9].
+
+   ci: { sleep 0-3, energy 0-2, back 0-3, groin 0-3, shoulder 0-3 } | null
+   ctx: { injuries, focus:'upper'|'legs', hrvDip }
+   Pure. Returns { level, headline, points, downgrade, noTech, inj, move }. */
+const PHYS_SLEEP = ['Under 5 h', '5–6 h', '6–7 h', '7 h +'];
+const PHYS_ENERGY = ['Flat', 'OK', 'Good'];
+const PHYS_PAIN = ['None', 'Niggle', 'Sore', 'Painful'];
+function physGuidance(ci, ctx) {
+  ctx = ctx || {};
+  const base = physInj(ctx.injuries);
+  const inj = Object.assign({}, base);
+  const points = [];
+  let downgrade = false, noTech = false, level = 'green', move = null;
+  if (!ci) {
+    return { level: 'green', headline: 'No check-in today — running the session as planned.', points: [], downgrade: false, noTech: false, inj, move: null };
+  }
+  if (ci.sleep === 0) {
+    downgrade = 'red'; noTech = true; level = 'red';
+    points.push('Under 5 hours: the short version today — about 60% of the sets at your normal weights, no finishers. Turning up is the win, and it is enough to hold everything you have.');
+  } else if (ci.sleep === 1) {
+    downgrade = 'light'; noTech = true; level = 'amber';
+    points.push('5–6 hours: same weights, one set less on each exercise, no finishers. One short night barely changes what you can lift; it is the extra sets you cannot recover from.');
+  }
+  if (ci.energy === 0) {
+    if (!downgrade) { downgrade = 'light'; noTech = true; points.push('Flat today: same weights, one set less on each exercise. Stop every set with two reps left.'); }
+    else if (downgrade === 'light' && ci.sleep === 1) { downgrade = 'red'; points[points.length - 1] = 'Short sleep and flat: the short version today — about 60% of the sets at your normal weights, nothing near failure.'; }
+    if (level === 'green') level = 'amber'; else level = 'red';
+  }
+  if (ctx.hrvDip && !downgrade) {
+    downgrade = 'light'; noTech = true; if (level === 'green') level = 'amber';
+    points.push('HRV has sat under your baseline three mornings running: one set less on each exercise today.');
+  }
+  /* Joints. A painful one is always said. Sore ones are said ONCE, together,
+     and how depends on whether today changes because of them: raised for
+     the day (exercises swapped), already protected and loaded by this
+     session (take care), or simply not in play today (one quiet line, and
+     the day stays green). */
+  const list = xs => xs.length < 2 ? xs.join('') : xs.slice(0, -1).join(', ') + ' and ' + xs[xs.length - 1];
+  const loadsToday = a => (a === 'shoulder' ? ctx.focus === 'upper' : ctx.focus === 'legs');
+  const sore = [];
+  let swapped = false;
+  for (const a of PHYS_AREAS) {
+    const v = ci[a] || 0;
+    const name = PHYS_AREA_LABEL[a];
+    if (v >= 3) {
+      inj[a] = 2; level = 'red';
+      if (loadsToday(a)) move = a;
+      points.push(loadsToday(a)
+        ? `${name} is painful, and this is the session that loads it most. Better to swap today with the easy cardio day in the Plan tab — or do the protected version below and stop any exercise that brings the pain on.`
+        : `${name} is painful. Today's session barely touches it and anything that could has been swapped out — stop any exercise that brings the pain on. Sharp or worsening pain is one for your physio.`);
+    } else if (v === 2) {
+      sore.push({ a, name, raised: base[a] < 2 });
+      inj[a] = 2;
+    } else if (v === 1 && base[a] === 0) {
+      inj[a] = 1; swapped = true;
+      points.push(`${name} has a niggle: the hardest exercises on it are swapped out for today.`);
+    }
+  }
+  if (sore.length) {
+    const cap = list(sore.map((x, i) => (i ? x.name.toLowerCase() : x.name)));
+    const them = sore.length > 1 ? 'them' : 'it';
+    if (sore.some(x => x.raised && loadsToday(x.a))) {
+      swapped = true;
+      if (level === 'green') level = 'amber';
+      points.push(`${cap} sore: today's exercises are swapped to the versions that leave ${them} alone.`);
+    } else if (sore.some(x => loadsToday(x.a))) {
+      if (level === 'green') level = 'amber';
+      points.push(`${cap} sore — already on Protect, so this session is built around ${them}. Stop any exercise that brings the pain on.`);
+    } else {
+      points.push(`${cap} sore: nothing in today's session loads ${them}.`);
+    }
+  }
+  const headline = level === 'green'
+    ? (ctx.recover ? 'Good to go. Recovery week — easy sets, nothing to prove.'
+      : ctx.arc === 'calibrate' ? 'Good to go. First week of the block — match last time with 2–3 reps in hand; next week it is one more rep again.'
+      : 'Good to go. Chase the rep targets — one more than last time is a win.')
+    : level === 'amber' ? (downgrade || swapped ? 'Adjusted for today.' : 'Good to go — with care.') : (downgrade ? 'The short version today.' : 'Protect today.');
+  return { level, headline, points, downgrade, noTech, inj, move };
+}
+
+/* =====================================================================
+   RECOVERY WEEK — offered, never scheduled
+   =====================================================================
+   The "deload radar" could not be explained in a sentence, so nobody could
+   tell whether to believe it. This can. A recovery week is suggested when
+   two of these three are true:
+
+     1. LIFTS  — reps fell at the same weight on three or more exercises
+                 across the last two sessions.
+     2. SLEEP  — four or more of the last seven check-ins were under 6 hours.
+     3. BODY   — energy was flat on three of the last five check-ins, or HRV
+                 has been under baseline three mornings running.
+
+   Accepting it halves the sets for seven days and holds every weight. The
+   calendar does not move. There are no scheduled deload weeks [P5]: the
+   first week of each block is the lighter one, and a missed session is
+   already a rest.
+
+   sessions: done sessions, any order. checkins: { date: ci }. Pure. */
+function physRecoverySignal(sessions, checkins, todayISO, hrvDip) {
+  const reasons = [];
+  const done = (sessions || []).filter(s => s && s.status === 'done' && s.date <= todayISO).sort((a, b) => (a.date < b.date ? -1 : 1));
+  const byEx = {};
+  for (const s of done) for (const e of (s.exercises || [])) {
+    const sets = (e.sets || []).filter(x => x.done && x.reps > 0);
+    if (!sets.length) continue;
+    const top = Math.max(...sets.map(x => x.weight || 0));
+    (byEx[e.exId] = byEx[e.exId] || []).push({ date: s.date, top, reps: sets.filter(x => (x.weight || 0) === top).map(x => x.reps), recover: s.phase === 'physDeload' || !!s.downgraded });
+  }
+  const lastTwo = done.filter(s => !s.downgraded && s.phase !== 'physDeload').slice(-2).map(s => s.date);
+  let compared = 0, fell = 0;
+  for (const id in byEx) {
+    const h = byEx[id].filter(x => !x.recover);
+    for (let i = 1; i < h.length; i++) {
+      if (!lastTwo.includes(h[i].date) || h[i].top !== h[i - 1].top) continue;
+      const n = Math.min(h[i].reps.length, h[i - 1].reps.length);
+      if (!n) continue;
+      const sum = a => a.slice(0, n).reduce((x, y) => x + y, 0);
+      compared++;
+      if (sum(h[i].reps) <= sum(h[i - 1].reps) - 2) fell++;
+    }
+  }
+  if (fell >= 3) reasons.push(`reps fell at the same weight on ${fell} exercises across your last two sessions`);
+  const cis = Object.keys(checkins || {}).filter(d => d <= todayISO && d > dadd(todayISO, -7)).sort().map(d => checkins[d]);
+  const short = cis.filter(c => c && c.sleep != null && c.sleep <= 1).length;
+  if (short >= 4) reasons.push(`${short} of your last ${cis.length} check-ins were under 6 hours' sleep`);
+  const last5 = Object.keys(checkins || {}).filter(d => d <= todayISO).sort().slice(-5).map(d => checkins[d]);
+  const flat = last5.filter(c => c && c.energy === 0).length;
+  if (flat >= 3) reasons.push(`energy was flat on ${flat} of your last ${last5.length} check-ins`);
+  else if (hrvDip) reasons.push('HRV has been under your baseline three mornings running');
+  return { suggest: reasons.length >= 2, reasons, compared, fell };
+}
+
+/* =====================================================================
+   THE RETURN LADDER — when a joint's status should change
+   =====================================================================
+   Protect → Careful → Clear, one step at a time, on the athlete's say-so.
+   The app only notices: two quiet weeks is the cue to step down and unlock
+   the next tier of exercises; two sore check-ins in a week is the cue to
+   step back up. It never changes a status by itself.
+
+   Quiet means: at least six check-ins in the last fourteen days, the first
+   of them ten or more days ago, none of them above "niggle" (for Protect →
+   Careful) or above "none" (for Careful → Clear). Six good days in a row
+   is not two quiet weeks.
+
+   PHYS_FLOOR: the shoulder was operated on and has less range than it
+   used to; that is its normal, not a flare that will pass. The app never
+   offers to mark it Clear — which would put dips, upright rows and deep
+   flyes back on the plan — though the athlete can still set it by hand.
+   Pure. Returns { area, from, to, why } or null. */
+const PHYS_FLOOR = { back: 0, groin: 0, shoulder: 1 };
+function physLadder(area, level, checkins, todayISO) {
+  const days = Object.keys(checkins || {}).filter(d => d <= todayISO && d > dadd(todayISO, -14)).sort();
+  const vals = days.map(d => (checkins[d] || {})[area]).filter(v => v != null);
+  const week = Object.keys(checkins || {}).filter(d => d <= todayISO && d > dadd(todayISO, -7)).map(d => (checkins[d] || {})[area] || 0);
+  const sore = week.filter(v => v >= 2).length;
+  if (level < 2 && sore >= 2) return { area, from: level, to: level + 1, why: `${PHYS_AREA_LABEL[area]} has been sore on ${sore} check-ins this week.` };
+  const have = days.filter(d => (checkins[d] || {})[area] != null);
+  const spanOK = have.length > 0 && have[0] <= dadd(todayISO, -10);
+  if (level > (PHYS_FLOOR[area] || 0) && vals.length >= 6 && spanOK) {
+    const cap = level === 2 ? 1 : 0;
+    if (vals.every(v => v <= cap)) return { area, from: level, to: level - 1, why: `${PHYS_AREA_LABEL[area]} has been ${cap ? 'no worse than a niggle' : 'completely quiet'} for two weeks (${vals.length} check-ins).` };
+  }
+  return null;
+}
+/* What a change of status puts on or takes off the menu, by name — so the
+   offer to step down says what it unlocks. */
+function physUnlocks(area, from, to) {
+  const i = PHYS_AREAS.indexOf(area);
+  const seen = new Set(), out = [];
+  for (const id of PHYS_ORDER) for (const sl of PHYS_SESSIONS[id].slots) for (const ex of physSlotOptions(sl)) {
+    if (seen.has(ex) || !EXERCISES[ex]) continue;
+    seen.add(ex);
+    const r = physRisk(ex)[i];
+    const was = r <= 2 - from, now = r <= 2 - to;
+    if (was !== now) out.push(EXERCISES[ex].name);
+  }
+  return out;
+}
+
+/* =====================================================================
+   ROUTINES — written, not assembled
+   =====================================================================
+   prepRoutine() and stretchRoutine() build a routine from muscle tags, and
+   for a runner's body that was fine. Here it produced arm circles and ankle
+   rocks before a pressing day for someone whose actual limits are a tight
+   right hip, a sore lower back and a stiff operated shoulder.
+
+   So these are fixed lists, each written for one job:
+     reset    — the hip and back routine: the hard-ball work the physio
+                prescribed, then hip range, then the two trunk drills with
+                the best record for a sore lower back. Daily, 4 or 8 min.
+     prep     — before lifting. Movements only, nothing held [warm-up refs
+                1-3 above]: the shoulder prep an operated shoulder needs
+                before pressing, or the hip prep before legs.
+     cool     — after lifting. Holds, 30-45 s: the stretches that open what
+                the session shortened, plus the hips every time.
+     mobility — the longer session on the cardio days.
+   Items carry the STRETCHES shape so the one routine player runs them.
+   `when` gates an item on the joint status: 'groinOK' items — the adductor
+   rock-backs and the 90-90 hip rotations — are skipped while the groin is
+   on Protect, because an angry adductor is not stretched or wound into
+   end-range rotation; 'backOK' items wait for the back to leave Protect. */
+const physMove = (id, name, hold, perSide, instr, why, extra) => Object.assign({ id, name, hold, perSide: !!perSide, instr, why, setup: 6 }, extra || {});
+const PHYS_MOVES = {
+  ballGlute:  physMove('ph-ball-glute', 'Ball: outer glute', 40, true, 'Lean your outer buttock — just behind and below the hip bone — onto a hard ball against a wall or the floor. Find the tender spot, breathe out, make small slow circles. Firm, not sharp: about 5 out of 10.', 'This is the work your physio prescribed. The muscles on the outside of the hip hold the pelvis level; tight ones are a common companion of a sore lower back on the same side.'),
+  ballPiri:   physMove('ph-ball-piri', 'Ball: deep glute, figure-4', 40, true, 'Sit on the ball under one buttock and cross that ankle over the other knee. Lean toward the crossed side until you find the spot, then rock slowly. Ease off if anything shoots down the leg.', 'The deep rotators under the glute are the usual home of "tight hip" on the side a back is sore.'),
+  ballTfl:    physMove('ph-ball-tfl', 'Ball: front of the hip', 35, true, 'Lie face down with the ball just below and outside the front hip bone, where a front pocket would be. Rest your weight on it and breathe. Small movements only.', 'The front-outside hip muscle shortens with sitting and pulls the pelvis forward, which the lower back then has to answer for.'),
+  ballQl:     physMove('ph-ball-ql', 'Ball: side of the low back', 30, true, 'Stand side-on to a wall with the ball between the wall and the soft part of your side, between ribs and pelvis — never on the spine. Lean in gently and bend your knees to roll a few centimetres.', 'One-sided low-back soreness often sits in this muscle. Gentle pressure only; it responds to patience, not force.'),
+  hipFlexDyn: physMove('ph-hipflex-dyn', 'Half-kneeling hip opener', 30, true, 'Kneel on one knee, other foot in front. Tuck your tailbone under and squeeze the glute of the kneeling leg, then ease your hips forward and back. Slow pulses, no arching. Back off if it brings on the groin pain.', 'Opens the front of the hip so the lower back does not have to arch to make up for it.'),
+  nineNinety: physMove('ph-9090', '90-90 hip switches', 40, false, 'Sit with both knees bent to 90°, one leg in front and one out to the side. Rotate both knees over to the other side and back, chest tall. Use your hands behind you if you need them.', 'Hip rotation is the range a tight hip loses first, and the range the lower back twists to replace.', { when: 'groinOK' }),
+  catCamel:   physMove('ph-catcamel', 'Cat-camel', 30, false, 'On hands and knees. Round your back gently up, then let it sink — slow, small, pain-free. This is motion, not a stretch: do not push into either end.', 'The gentlest way to get a stiff lower back moving before it is asked to do anything.'),
+  birdDog:    physMove('ph-birddog', 'Bird dog', 30, true, 'On hands and knees. Reach one arm forward and the opposite leg back until they are level, hold two breaths, lower. Hips stay square — imagine a glass of water on your lower back.', 'Trains the muscles along the spine and the glutes to hold the back still while the limbs move, at very low load.'),
+  sidePlankK: physMove('ph-sideplank-knee', 'Side plank from the knees', 25, true, 'On your side, forearm down, knees bent. Lift your hips so shoulders, hips and knees make a straight line. Hold, breathing normally.', 'The side of the trunk and the outer hip together — the support a one-sided sore back is usually missing.'),
+  gluteBridge:physMove('ph-bridge', 'Glute bridge, 2-second squeeze', 40, false, 'On your back, knees bent, feet flat. Lift your hips, squeeze your glutes hard for two seconds, lower slowly. Ribs down — the lift comes from the hips, not from arching.', 'Switches the glutes on so they, not the lower back, extend the hip in the session that follows.'),
+  addIso:     physMove('ph-add-iso', 'Gentle adductor squeeze', 30, false, 'On your back, knees bent, a ball or rolled towel between them. Squeeze at about half effort and hold, breathing normally. Stay at 2 out of 10 pain or less.', 'A pain-free hold wakes the adductors up and usually quietens a sore groin for the session.'),
+  ankleRock:  physMove('ph-ankle', 'Ankle rocks', 25, true, 'Foot flat, drive the knee forward over the toes and back, heel down the whole time.', 'Ankle range decides how well the knee and hip can share the work on any leg exercise.'),
+  boxSquat:   physMove('ph-boxsquat', 'Sit-to-stand', 35, false, 'Stand in front of a bench. Sit back to it slowly, touch, stand up tall. Only as deep as is completely comfortable for the back and groin.', 'Rehearses the leg pattern at bodyweight and tells you, before any load, how the back and hip are today.', { when: 'backOK' }),
+  openBook:   physMove('ph-openbook', 'Open-book rotations', 30, true, 'Lie on your side, knees bent, arms straight out in front. Sweep the top arm up and over to open your chest toward the ceiling, following your hand with your eyes. Back and forth.', 'The upper back has to rotate and extend for the shoulder to move well; when it will not, the shoulder joint makes up the difference.'),
+  bandEr:     physMove('ph-band-er', 'Band external rotation', 30, true, 'Elbow tucked into your side and bent to 90°, band or light cable in hand. Rotate the forearm outward like opening a door, pause, return slowly. About 12–15.', 'The small muscles at the back of the shoulder keep the ball centred in the socket while you press. The most important half-minute here for an operated shoulder.'),
+  pullApart:  physMove('ph-pullapart', 'Band pull-aparts', 30, false, 'Band at chest height, arms straight. Pull it apart to your chest, squeeze the shoulder blades, return slowly. No band: use the lightest setting on a cable or reverse pec-deck.', 'Warms the rear delts and mid-back that steady every press and pull.'),
+  wallSlide:  physMove('ph-wallslide', 'Wall slides', 30, false, 'Back to a wall, arms in a goalpost shape. Slide them up as far as they go while keeping contact, then down. The left will stop sooner — let it. Never force the top.', 'Takes the shoulder through the overhead range it has today, which is the range the session should use.'),
+  scapPush:   physMove('ph-scappush', 'Scap push-ups', 25, false, 'Hands on a bench or the floor, arms locked. Let your chest sink between the shoulder blades, then push the floor away. Elbows stay straight throughout.', 'Wakes up the muscle that holds the shoulder blade to the ribs — the platform every press pushes from.'),
+  latHang:    physMove('ph-lat-prayer', 'Bench lat stretch', 40, false, 'Kneel in front of a bench, elbows on it, hands together. Sink your chest toward the floor and let your head drop between your arms.', 'Long lats pull the shoulder forward and down. This is the overhead-range stretch that is easiest on the joint itself.'),
+  doorPec:    physMove('ph-door-pec', 'Doorway chest stretch', 35, true, 'Forearm on a door frame with the elbow a little BELOW shoulder height. Step through gently until the chest opens. Lower the elbow further on the left if it pinches.', 'A tight chest drags the shoulder forward. Keeping the elbow low stretches the pec without levering the front of the joint.'),
+  crossBody:  physMove('ph-crossbody', 'Cross-body shoulder stretch', 30, true, 'Bring one arm across your chest and hug it in with the other. Keep the shoulder down, away from your ear.', 'The back of the shoulder is often what stiffens after surgery; this is the stretch for it.'),
+  childSide:  physMove('ph-child-side', 'Child\'s pose with a side reach', 40, true, 'Kneel and sit back toward your heels, arms long in front. Walk both hands to one side until the opposite flank and low back stretch. Breathe into that side.', 'Reaches the lat and the side of the lower back in one position — the long line that tightens on the sore side.'),
+  tExt:       physMove('ph-t-ext', 'Upper-back extension over a bench', 40, false, 'Sit on the floor with your shoulder blades against the edge of a bench, hands behind your head. Lean back over the edge, breathe out, come up. Hips stay down.', 'Undoes the rounded position pressing and curling leave you in.'),
+  bicepWall:  physMove('ph-bicep-wall', 'Biceps wall stretch', 30, true, 'Stand side-on to a wall, palm flat against it behind you at hip height, thumb down. Turn your body slowly away. Keep it gentle on the left.', 'Lengthens the biceps and the front of the shoulder after curls.'),
+  triOver:    physMove('ph-tri-over', 'Overhead triceps stretch', 30, true, 'Reach one arm up and bend the elbow so the hand drops behind your head. Ease the elbow back with the other hand, only as far as the shoulder allows.', 'The long head of the triceps crosses the shoulder; this is the only position that stretches it.'),
+  couch:      physMove('ph-couch', 'Couch stretch', 45, true, 'Kneel with your back foot up on a bench behind you. Tuck your tailbone under, squeeze that glute and stand the front leg tall. Strong one — ease in, and back off if the groin objects.', 'The deepest hip-flexor and quad stretch there is. A short front of the hip is a common reason a lower back arches and aches.'),
+  fig4:       physMove('ph-fig4', 'Figure-4 glute stretch', 45, true, 'Lie on your back. Cross one ankle over the other knee, reach through and pull the bottom thigh toward your chest.', 'The stretch for the same deep hip muscles the ball works on.'),
+  nineLean:   physMove('ph-9090-lean', '90-90 forward lean', 40, true, 'Sit in the 90-90 position, front shin across you. Keep your back long and hinge forward over the front shin until the outer hip stretches.', 'Hip rotation, held — the range that takes the twist off the lower back.', { when: 'groinOK' }),
+  hamLying:   physMove('ph-ham', 'Lying hamstring stretch', 40, true, 'On your back, lift one leg with your hands behind the thigh. Keep the knee slightly soft and draw the leg toward you. Lower back stays on the floor.', 'Done lying down, so the hamstring lengthens without the lower back rounding to fake it.'),
+  calfWall:   physMove('ph-calf', 'Calf stretch', 30, true, 'Hands on a wall, one foot back, heel down, knee straight. Lean in until the calf pulls.', 'Calves are trained every leg day and stretched by nothing else.'),
+  frog:       physMove('ph-frog', 'Adductor rock-backs', 35, false, 'On hands and knees, knees a little wider than hips. Rock your hips slowly back toward your heels and forward again. Stay well inside any stretch that feels sharp.', 'Restores inner-thigh length once the groin is past the sore stage. Rocking, not holding, keeps it gentle.', { when: 'groinOK' }),
+};
+/* Movements rather than holds — the routine player says GO for these and
+   HOLD IT for the rest. */
+for (const k of ['ballGlute', 'ballPiri', 'ballTfl', 'ballQl', 'hipFlexDyn', 'nineNinety', 'catCamel', 'birdDog', 'gluteBridge', 'ankleRock', 'boxSquat', 'openBook', 'bandEr', 'pullApart', 'wallSlide', 'scapPush', 'frog']) PHYS_MOVES[k].go = true;
+const PM = PHYS_MOVES;
+const PHYS_ROUTINES = {
+  /* Four minutes, because the version that gets done daily is the short
+     one: the two ball spots and the hip opener. The full one adds the side
+     of the back, hip rotation and the two trunk drills. */
+  resetShort: [PM.ballGlute, PM.ballPiri, PM.hipFlexDyn],
+  resetFull:  [PM.ballGlute, PM.ballPiri, PM.hipFlexDyn, PM.ballQl, PM.nineNinety, PM.catCamel, PM.birdDog],
+  prepUpper:  [PM.catCamel, PM.openBook, PM.bandEr, PM.pullApart, PM.wallSlide, PM.scapPush],
+  prepLegs:   [PM.catCamel, PM.gluteBridge, PM.birdDog, PM.sidePlankK, PM.addIso, PM.ankleRock, PM.boxSquat],
+  coolChest:  [PM.doorPec, PM.crossBody, PM.latHang, PM.tExt, PM.childSide, PM.fig4],
+  coolArms:   [PM.crossBody, PM.bicepWall, PM.triOver, PM.latHang, PM.tExt, PM.fig4],
+  coolLegs:   [PM.couch, PM.fig4, PM.nineLean, PM.hamLying, PM.childSide, PM.calfWall, PM.frog],
+  mobility:   [PM.ballGlute, PM.ballPiri, PM.ballTfl, PM.couch, PM.nineLean, PM.childSide, PM.openBook, PM.doorPec, PM.crossBody, PM.birdDog],
+};
+const PHYS_PREP = { physCBA: 'prepUpper', physSA: 'prepUpper', physCBB: 'prepUpper', physAS: 'prepUpper', physLegs: 'prepLegs' };
+const PHYS_COOL = { physCBA: 'coolChest', physCBB: 'coolChest', physSA: 'coolArms', physAS: 'coolArms', physLegs: 'coolLegs' };
+/* A routine by key, filtered for the joint status and trimmed to a budget.
+   mins is a ceiling: items are taken in written order (which is priority
+   order) until the next one would not fit. Returns { list, total }. */
+function physRoutine(key, inj, mins) {
+  const s = physInj(inj);
+  const src = (PHYS_ROUTINES[key] || []).filter(it => !(it.when === 'groinOK' && s.groin >= 2) && !(it.when === 'backOK' && s.back >= 2));
+  const budget = mins ? mins * 60 + 20 : Infinity;
+  const list = []; let total = 0;
+  for (const it of src) {
+    const d = stretchDur(it);
+    if (total + d > budget) continue;
+    list.push({ ...it }); total += d;
+  }
+  return { list, total };
+}
+
+/* =====================================================================
+   CARDIO — minutes a week, easy, low impact
+   =====================================================================
+   Thursday is the steady session, Sunday a longer walk or a second one.
+   Both are easy on purpose: this is for the heart, for the deficit and —
+   the walking especially — for the back [P7], and none of it should cost
+   the lifting [P6]. The weekly target counts every logged minute, on any
+   day, including a pram walk. No rower while the back is flagged: it is a
+   loaded hinge, repeated a few hundred times. */
+const PHYS_Z2_TARGET = [90, 120, 150];   // minutes a week by block; the third holds from then on
+function physZ2Target(dateISO) {
+  const w = physWhere(dateISO);
+  return PHYS_Z2_TARGET[Math.min(w ? w.block : 0, PHYS_Z2_TARGET.length - 1)];
+}
+function physCardioDay(kind, w) {
+  if (kind === 'z2') {
+    const mins = w.block === 0 ? 30 : 40;
+    return {
+      kind: 'cardio', mobility: true,
+      title: 'Easy run + hip & back reset',
+      sub: `${mins} min easy run at ${HR_EASY} — you can talk in full sentences; slower than feels necessary. Soft surface or treadmill if the back is grumbling. Then the mobility session.`,
+      cardio: { type: 'easy', machine: 'Run (or bike / incline walk)', mins, main: `${mins} min easy`, target: `${HR_EASY} · full sentences` },
+    };
+  }
+  /* The short hard session, run (Dan, 28 Nov: "I can do a short hard
+     session with my back the way it is" — then "I want to run instead of
+     bike"). A ladder that gets a little harder every week: more reps, then
+     longer reps, up to the classic 4 × 4 min (Helgerud 2007), after which
+     the pace goes up 0.2 km/h a week. Starting at 2-minute reps, not 4,
+     because fast running is what loads the adductors hardest and the groin
+     is the joint to bring along slowly. */
+  const n = w.block * PHYS_BLOCK_WEEKS + (w.week - 1);
+  /* Every eight weeks, starting in week 2, Sunday is the run check instead:
+     12 minutes as far as you can (Cooper's test). Distance converts to an
+     estimated VO2max, so heart fitness gets a number to beat like the lifts
+     do. Never in a block's last week — that one is for the lifts. */
+  if (physRunTestWeek(n)) {
+    return {
+      kind: 'cardio', mobility: true,
+      title: 'Run check: 12-minute test + reset',
+      sub: '10 min easy jog with three 20-second pick-ups, then 12 minutes as far as you can on the treadmill at 1% incline — settle into a hard, even pace and give everything in the last two. Log the distance. Then walk it off and do the mobility session. Back or groin painful today? Skip the test and do an easy run; the next check is in eight weeks.',
+      cardio: { type: 'test', machine: 'Run · treadmill 1%', mins: 30, main: '12 min as far as you can', target: 'Even and hard; last 2 min all out', unit: 'km' },
+    };
+  }
+  const [reps, len, rec] = PHYS_RUN_LADDER[Math.min(n, PHYS_RUN_LADDER.length - 1)];
+  const atTop = n >= PHYS_RUN_LADDER.length - 1;
+  const mins = 10 + reps * len + (reps - 1) * rec;
+  const pace = n === 0
+    ? 'First time: a pace you could hold for about 10 minutes flat out, no faster.'
+    : atTop
+      ? 'Same reps as last week, 0.2 km/h faster — if last week\'s final rep was a real fight, keep the pace instead.'
+      : 'Same pace as last week; the reps are what got longer.';
+  return {
+    kind: 'cardio', mobility: true,
+    title: 'Run intervals + reset',
+    sub: `10 min easy jog, then ${reps} × ${len} min hard (${HR_HARD}) with ${rec} min walk or jog between, then cool down. Treadmill at 1% incline: even pace, no sprinting. ${pace} Stop the session if the groin pulls.`,
+    cardio: { type: 'hiit', machine: 'Run · treadmill 1%', mins, main: `${reps} × ${len} min hard · ${rec} min easy`, target: `${HR_HARD} · a few words at a time`, unit: 'km/h' },
+  };
+}
+function physRunTestWeek(n) { return n % 8 === 1; }
+/* Cooper (1968): VO2max ≈ (metres in 12 min − 504.9) / 44.73. A treadmill
+   at 1% incline is the usual stand-in for running outside. */
+function cooperVO2(km) { return km > 0 ? Math.round(((km * 1000 - 504.9) / 44.73) * 10) / 10 : null; }
+const PHYS_RUN_LADDER = [
+  [4, 2, 2], [5, 2, 2], [4, 3, 2], [5, 3, 2],      // block 1: more reps, then longer reps
+  [4, 4, 3],                                       // block 2 on: the 4 × 4, then the pace climbs each week
+];
+/* Minutes of logged cardio in the Mon–Sun week containing dateISO. */
+function physCardioMins(cardio, dateISO) {
+  const dow = new Date(dateISO + 'T12:00').getDay();
+  const mon = dadd(dateISO, -((dow + 6) % 7));
+  let m = 0;
+  for (let i = 0; i < 7; i++) { const c = (cardio || {})[dadd(mon, i)]; if (c && !c.skipped && c.min > 0) m += c.min; }
+  return m;
+}
+
+/* The bridge day. The new programme starts on a Monday; the Sunday before
+   it was, on the old calendar, hard rower intervals — and a hinge session
+   had been moved onto it. Neither belongs on a sore back the day before a
+   new block. */
+const PHYS_BRIDGE = {
+  date: '2026-11-29',
+  /* Dan, 28 Nov: "so I can start on Sunday". The first run back: short,
+     easy, and only a taste — the lifting starts the next morning. */
+  plan: { kind: 'cardio', mobility: true, optional: true, title: 'First run back + hip & back reset',
+    sub: 'Day one. 20–25 min easy run — properly easy, you can talk the whole way; walk a minute whenever you like. Then the mobility session. No intervals, no hinging: the lifting starts tomorrow.',
+    cardio: { type: 'easy', machine: 'Run (or walk)', mins: 25, main: '20–25 min easy run', target: 'Easy — conversational' } },
+};
+
+function buildPhysique() {
+  const weeks = [];
+  for (let n = 0; n < PHYS_CAL_BLOCKS * PHYS_BLOCK_WEEKS; n++) {
+    const monday = dadd(PHYS_START, n * 7);
+    const w = physWhere(monday);
+    weeks.push({
+      phase: physPhaseLabel(w), monday,
+      days: PHYS_LAYOUT.map((k, i) => dayFromPlan(dadd(monday, i), PHYS_SESSIONS[k] ? { kind: 'lift', tpl: k } : physCardioDay(k, w))),
+    });
+  }
+  return weeks;
+}
+
+/* ---- weekly sets per muscle: what the week is meant to deliver ----
+   Bands on MUSCLE_MAP's own convention (a set credits every muscle its
+   exercise is tagged with; arms are direct work only), so they can be read
+   straight against setsByMuscle(). Chest, back, shoulders and arms are the
+   priority; legs are deliberately at a holding dose for now [P1]. */
+const PHYS_TARGETS = {
+  chest: [14, 22], back: [14, 24], shoulders: [20, 34], biceps: [10, 16], triceps: [10, 16],
+  quads: [5, 10], hams: [3, 8], glutes: [3, 8], calves: [3, 6], core: [6, 12],
+};
+const PHYS_PRIORITY = ['chest', 'back', 'shoulders', 'biceps', 'triceps'];
+
+const WHY_PHYS = `**How this plan works**
+
+**The goal.** Look bigger through the chest, shoulders and arms with a narrower waist — while the back and groin heal and with the sleep you are actually getting.
+
+**The week** — five lifts of about 40 minutes (45 with the warm-up), one easy cardio day, one short hard one.
+• **Mon — Chest & Back A.** Incline press and pull-ups lead, then a second press and row, a fly and a lat isolation.
+• **Tue — Shoulders & Arms.** A shoulder press, side and rear delts, two curls and two triceps lifts.
+• **Wed — Legs & Core.** Machines only while the back is on Protect, plus the outer-hip and groin rebuild work.
+• **Thu — Easy run + mobility.** 30–40 easy minutes, then the hip and back routine.
+• **Fri — Chest & Back B.** A different press and pulldown, upper-chest work, side delts, abs.
+• **Sat — Arms & Delts.** The pump day: curls, triceps, side and rear delts, forearms, abs.
+• **Sun — Run intervals + mobility.** 25–40 minutes. It starts at 4 × 2 min hard and gets a little harder every week — more reps, then longer ones, up to 4 × 4 min — then 0.2 km/h faster each week. The session that moves heart fitness. Walks on any day count towards the weekly minutes.
+
+**Why it is shaped like this**
+• **Volume where you want the size.** Chest gets 16–20 sets a week, back 14–17 plus rear delts, side delts 9–11, biceps 12–14 and triceps 10–12 direct sets, across two or three days. More weekly sets grow more muscle, with diminishing returns — this sits in the productive middle. (Pelland 2024; Schoenfeld 2017)
+• **Legs on hold, not abandoned.** A much smaller dose than it takes to build is enough to keep the muscle while the back and groin settle. It climbs back as each joint clears.
+• **Effort, not exhaustion.** Most sets stop 1–2 reps short of failure; only the last week of a block goes all the way. Closer to failure grows a little more, but costs recovery you do not have spare. (Robinson 2024)
+• **Variety with a purpose.** New exercises, rep ranges and set styles every four weeks — Rebuild, Stretch, Density, Strength. Inside a block the main lifts stay put, because changing exercises too often is the one kind of variety that costs progress. (Kassiano 2022)
+• **No wasted weeks.** A planned deload did not help growth when it was tested and cost a little strength (Coleman 2024). Week 1 of each block is the lighter week; a recovery week is offered only when your own numbers ask for it.
+
+**How you progress**
+Every exercise has a rep range. Add reps until the first set reaches the top with every set still inside the range, then the weight goes up by the next step your gym actually has and you start again at the bottom. Most weeks the win is one more rep. Week 4 of each block ends the main lifts with an all-out set — that is the number the next block has to beat.
+
+**Your back, groin and shoulder**
+Each has a status — Protect, Careful or Clear — in Settings. Every exercise is rated for what it asks of each one, and the plan only gives you what the current status allows. Two quiet weeks of check-ins and the app offers the next step; a sore day and that day's session is rebuilt around it before you start.
+• **Back:** the daily hip and back reset is your physio's ball work plus hip range and two trunk drills. In a large Australian trial a walking programme roughly doubled the time before a back flared again. (WalkBack, Lancet 2024)
+• **Groin:** pain-free squeeze holds first, then a short-lever Copenhagen, then full loading — the staged approach adductor rehab has used since Hölmich 1999. Sharp pain on bringing the leg in deserves a look from your physio if they have not seen it yet.
+• **Shoulder:** pressing starts on machines and dumbbells with a neutral grip; dips, upright rows and deep flyes stay off until it is marked Clear.
+
+**Sleep and the check-in**
+A short night barely changes what you can lift, but several in a row drag the big lifts down, and lost sleep blunts muscle-building after training (Knowles 2018; Lamon 2021). So a bad night takes sets off the session and leaves the weights alone. HRV is optional now: it is a fair recovery marker, but sleep and the three joints are what actually change your session.
+
+**Recovery weeks**
+There is no deload radar any more. A recovery week is offered when two of these three are true: your reps fell at the same weight on three or more exercises across your last two sessions; four of your last seven check-ins were under six hours' sleep; energy was flat on three of your last five check-ins, or HRV has been under your baseline three mornings running. Say yes and the next seven days run at half the sets with every weight unchanged. Say no and it stays quiet for a week.
+
+**Cardio**
+One easy run (Thursday) and one short hard one (Sunday intervals), building from 90 to 150 minutes a week with walks counted — the health guidelines start at 150. The easy minutes are for your heart, your back and the cut; the intervals are the most time-efficient way to raise heart fitness (VO₂max), one of the strongest predictors of long-term health. Easy cardio does not cost muscle (Schumann 2022). If the back or groin is sore on the day, do the same session on the bike — the heart cannot tell the difference.
+
+**The cut**
+Slow is the only version that works alongside building: a small deficit, and protein around 150–170 g a day (about 2 g per kg). That is the range that best protected muscle in a deficit when the studies were pooled (Refalo, Trexler & Helms). After a bad night, eat at maintenance rather than stacking a deficit on top of no sleep. This is general guidance, not medical advice.`;
+
 /* Node test hook — `module` is undefined in the browser, so this is a no-op there
    and program.js stays a plain classic script. See tools/test-progression.js. */
 if (typeof module !== 'undefined' && module.exports) {
@@ -3117,6 +4429,12 @@ if (typeof module !== 'undefined' && module.exports) {
     missedLifts, rescueTarget, rescueWeek, RESCUE_LOOKBACK_DAYS, STREAK_GRACE_DAYS, daysApart,
     PREPS, PREP_INSIGHTS, PREP_SETUP_SECS, PREP_TIER_ORDER, RUN_LOADS, RUN_PREP_MINS,
     prepRoutine, plannedLoads, runLoads, runType, runPrepMins,
+    PHYS_START, PHYS_BLOCK_WEEKS, PHYS_BLOCKS, PHYS_CAL_BLOCKS, PHYS_AREAS, PHYS_AREA_LABEL, PHYS_LEVEL_LABEL, PHYS_EXERCISES, PHYS_INSIGHTS, PHYS_HOWTO, PHYS_RISK,
+    PHYS_THEMES, PHYS_ARC, PHYS_TECH, PHYS_LP, PHYS_FIXED_RANGE, PHYS_SESSIONS, PHYS_ORDER, PHYS_LAYOUT, PHYS_INC, PHYS_BIG_JUMP, PHYS_PAIR_GAP,
+    PHYS_SLEEP, PHYS_ENERGY, PHYS_PAIN, PHYS_MOVES, PHYS_ROUTINES, PHYS_PREP, PHYS_COOL, PHYS_Z2_TARGET, PHYS_BRIDGE, PHYS_TARGETS, PHYS_PRIORITY, WHY_PHYS,
+    physRunTestWeek, cooperVO2, physRisk, physInj, physAllowed, physBlockedBy, physTouches, physRange, physSlotOptions, physWhere, physPhaseLabel, isPhysTpl, materializePhys, physEstMins,
+    physInc, physStepUp, physStepDown, physPrescription, PHYS_FLOOR, PHYS_LAYOFF_DAYS, physLayoff, physWasBlocked, physGuidance, physRecoverySignal, physLadder, physUnlocks, physRoutine, physZ2Target, physCardioDay, physCardioMins,
+    buildPhysique, buildLegacyProgram,
     CARDIO_HR, CARDIO_MAX_MINS, CARDIO_WARMUP_MINS, CARDIO_COOLDOWN_MINS, CARDIO_EASY, SUNDAY_MACHINES, SUNDAY_PLAN, OUTPUT_STEP, sundayEntry, machineMins, hiitTarget, fmtDur, cardioPlan, hiitMins, hiitHardMins,
   };
 }

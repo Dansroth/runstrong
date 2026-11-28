@@ -9,7 +9,12 @@
 'use strict';
 
 const P = require('../js/program.js');
-const { nextPrescription, targetRPEForPhase, phaseKeyFromLabel, PHASE_POLICY, TEMPLATES, EXERCISES, WEIGHT_STEP_DEFAULT, buildProgram, STRETCH_SETUP_SECS, platesPerSide, PLATE_SET,
+/* v81: `buildProgram` in this file is the LEGACY calendar (race block + the
+   thirty-week hypertrophy block). The live calendar now hands over to the
+   physique programme on 30 Nov 2026 and is covered by tools/test-physique.js;
+   everything below still pins down the calendar that was actually lived,
+   which the app keeps building in full so history reads as it happened. */
+const { nextPrescription, targetRPEForPhase, phaseKeyFromLabel, PHASE_POLICY, TEMPLATES, EXERCISES, WEIGHT_STEP_DEFAULT, buildLegacyProgram: buildProgram, STRETCH_SETUP_SECS, platesPerSide, PLATE_SET,
         HYPER_MESO_WEEKS, HYPER_POOLS, HYPER_ORDER, weeksSince, hyperExId, materializeTemplate, dadd } = P;
 
 const STEP = WEIGHT_STEP_DEFAULT;   // 1 kg
@@ -59,6 +64,10 @@ const EXPECT = {
   hyperDeload: { under: 'hold',    at: 'hold',              over: 'down' },
   // run-build down week: load held, never pushed, still cut if it was too hard
   down:     { under: 'hold',       at: 'hold',              over: 'down' },
+  // v81 physique programme: loads come from physPrescription(), but an
+  // exercise looked up by phase key still gets build-shaped behaviour.
+  phys:       { under: 'up',       at: 'up',                over: 'down' },
+  physDeload: { under: 'hold',     at: 'hold',              over: 'down' },
 };
 const dir = (w, base) => (w > base ? 'up' : w < base ? 'down' : 'hold');
 
@@ -715,7 +724,7 @@ group('sets and tonnage per muscle: logged only, every mapped muscle credited');
   eq('bodyweight work counts as sets…', setsByMuscle(bw, '2026-10-05', '2026-10-11').core, 2);
   ok('…but carries no tonnage', !(tonnageByMuscle(bw, '2026-10-05', '2026-10-11').core));
   // planned side: materialised, so the ramp and the deload are in the numbers
-  const weeks = P.buildProgram().weeks;
+  const weeks = P.buildLegacyProgram().weeks;
   /* Derived from HYPER_START, not hardcoded: the block start moved once
      already (the recovery week was dropped) and these silently followed. */
   /* Measured against the SECOND mesocycle, not the first. Block week 1 carries
@@ -1098,7 +1107,7 @@ group('parsing a Runna run screen: shape-matched, never positional');
    =================================================================== */
 group('dated exceptions: this week only, and they expire by themselves');
 {
-  const { DAY_OVERRIDES, buildProgram, TEMPLATES, MUSCLE_MAP, materializeTemplate, HYPER_START } = P;
+  const { DAY_OVERRIDES, buildLegacyProgram: buildProgram, TEMPLATES, MUSCLE_MAP, materializeTemplate, HYPER_START } = P;
   const prog = buildProgram();
   const dayOn = iso => prog.weeks.flatMap(w => w.days).find(d => d.date === iso);
 
