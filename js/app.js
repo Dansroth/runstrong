@@ -436,12 +436,13 @@ function loadState() {
    further down the file would still be in its temporal dead zone at that point
    and take the whole app down before the first render. */
 let _exHistCache = null, _mergedAllCache = null, _actIndex = null, _actIndexKey = null, _actIndexOther = null;
+let _creatureCache = null;   // v82: see THE CREATURE
 
 let ST = loadState();
 function save() {
   // Every mutation funnels through here, which makes it the honest place to drop
   // the derived caches — they are rebuilt lazily on the next read.
-  invalidateExHistory(); invalidateMergedRuns(); invalidatePlan();
+  invalidateExHistory(); invalidateMergedRuns(); invalidatePlan(); _creatureCache = null;
   // Unlike loadState(), this used to have no guard at all: a quota-exceeded
   // device or a private-browsing storage restriction would throw straight out
   // of whatever handler called save() — nearly every mutating handler in the
@@ -458,7 +459,7 @@ save(); // persist immediately so migrations and first-visit program generation 
 
 /* ================= helpers ================= */
 const $ = sel => document.querySelector(sel);
-const APP_VERSION = 'v81';   // keep in step with the sw.js CACHE bump each deploy
+const APP_VERSION = 'v82';   // keep in step with the sw.js CACHE bump each deploy
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 function toast(msg, ms) {
   let el = document.getElementById('toast');
@@ -917,8 +918,8 @@ let elapsedInterval = null;
 function render() {
   // 'history' and 'trends' stay mapped as aliases of the merged Progress tab so any
   // older deep link (or a stale service-worker page) still lands somewhere sensible.
-  const views = { home: vHome, schedule: vSchedule, session: vSession, summary: vSummary, exdetail: vExDetail, daypreview: vDayPreview, settings: vSettings, stretch: vStretch, catalogue: vCatalogue, programme: vProgramme, progress: vProgress, history: vProgress, trends: vProgress };
-  invalidateMergedRuns(); invalidateExHistory(); invalidatePlan();   // one build per render, never a stale one
+  const views = { home: vHome, schedule: vSchedule, session: vSession, summary: vSummary, exdetail: vExDetail, daypreview: vDayPreview, settings: vSettings, stretch: vStretch, catalogue: vCatalogue, programme: vProgramme, creature: vCreature, progress: vProgress, history: vProgress, trends: vProgress };
+  invalidateMergedRuns(); invalidateExHistory(); invalidatePlan(); _creatureCache = null;   // one build per render, never a stale one
   const keepScroll = view.name === 'session' ? window.scrollY : null;   // logging a set must not move the page
   // a crashing view must never leave the app silently frozen — show what broke instead
   try {
@@ -952,7 +953,7 @@ function fmtElapsed(ms) {
 }
 
 function bindNav() {
-  const NAV_OF = { exdetail: 'progress', history: 'progress', trends: 'progress' };
+  const NAV_OF = { exdetail: 'progress', history: 'progress', trends: 'progress', creature: 'home' };
   document.querySelectorAll('[data-nav]').forEach(b => {
     const on = b.dataset.nav === (NAV_OF[view.name] || view.name);
     b.classList.toggle('active', on);
@@ -1428,6 +1429,7 @@ window.pickCardioRpe = function (v) {
 };
 window.saveCardio = function (date) {
   const m = $('#modal');
+  let crBefore = null; try { crBefore = creature(); } catch (e) {}
   const rpe = parseInt(m.dataset.rpe, 10);
   if (!rpe) { const row = $('#cardiorpes'); if (row) { row.classList.remove('nudge'); void row.offsetWidth; row.classList.add('nudge'); } toast('Tap an RPE — it is how the sessions are compared week to week.'); return; }
   const hr = parseInt($('#cardiohr').value, 10);
@@ -1436,6 +1438,7 @@ window.saveCardio = function (date) {
   ST.cardio[date] = { min: parseInt(m.dataset.min, 10), hr: isNaN(hr) ? null : hr, rpe, note: $('#cardionote').value.trim() };
   if (out > 0 && out <= 2000) ST.cardio[date].output = Math.round(out * 100) / 100;
   save(); closeModal(); render();
+  if (crBefore) try { creatureToastAfter(crBefore); } catch (e) { console.error(e); }
 };
 window.skipCardio = function (date) {
   ST.cardio = ST.cardio || {};
@@ -2728,6 +2731,7 @@ function vSummary() {
   <main>
     <div class="card"><div class="card-kicker">Session complete ✓</div><div class="card-title">${esc(s.title)}</div>
     <div class="card-sub">${fmtDate(s.date)}${mins ? ` · ${mins} min` : ''}${s.downgraded ? ' · downgraded' : ''}</div></div>
+    ${(() => { try { return creatureSummaryCard(s.date); } catch (e) { console.error(e); return ''; } })()}
     <div class="statgrid">
       <div class="stat"><div class="stat-v">${(vol / 1000).toFixed(1)}t</div><div class="stat-l">total volume</div></div>
       <div class="stat"><div class="stat-v">${rN ? rN.toFixed(1) : '—'}</div><div class="stat-l">avg RPE${rP ? ` (last: ${rP.toFixed(1)})` : ''}</div></div>
@@ -5122,6 +5126,337 @@ window.setPhysPick = function (key, exId) {
 };
 window.clearPhysPicks = function () { const w = physNow(); if (w) delete ST.physPicks[w.block]; save(); openPhysPicks(); };
 
+/* =====================================================================
+   THE CREATURE (v82) — the app side
+   =====================================================================
+   The rules are in program.js (CREATURE). This half turns ST into the day
+   list and stat inputs those rules take, draws the creature, and puts it on
+   Today, on its own screen and on the session summary. Nothing here is
+   stored: XP, level, stats and form are all recomputed from what was
+   logged, so editing a set or deleting a session can never leave the
+   creature out of step with the log. The only saved thing is its name. */
+function creatureName() { return (ST.settings.creatureName || '').trim() || 'Ember'; }
+
+/* One entry per day from hatching to asOf. */
+function creatureDays(asOf) {
+  const out = [];
+  for (let d = CREATURE_HATCH, g = 0; d <= asOf && g < 4000; d = dadd(d, 1), g++) {
+    const day = { date: d };
+    const s = ST.sessions[d];
+    if (s && s.status === 'done') {
+      let done = 0, planned = 0;
+      for (const e of s.exercises) { planned += e.sets.length; done += e.sets.filter(t => t.done).length; }
+      let prs = 0;
+      try { prs = sessionPRs(s).length; } catch (e) { prs = 0; }
+      day.lift = { done, planned, prs };
+    }
+    const c = cardioFor(d);
+    if (c) day.cardio = { hr: !!c.hr };
+    const pd = dayFor(d);
+    if (pd && (pd.kind === 'mobility' || pd.mobility) && routineDone(d, 'stretch')) day.mobility = true;
+    if (ST.resets && ST.resets[d]) day.reset = true;
+    if (checkinFor(d)) day.checkin = true;
+    out.push(day);
+  }
+  return out;
+}
+
+/* Best estimated 1RM per exercise inside a window. Above 12 effective reps
+   e1rm() declines to guess, so the plain weight × (1 + reps/30) stands in —
+   it is only ever compared with itself, exercise by exercise. */
+function creatureBests(from, to) {
+  const best = {};
+  for (const id in ST.sessions) {
+    const s = ST.sessions[id];
+    if (s.status !== 'done' || s.date < from || s.date > to) continue;
+    for (const e of s.exercises) {
+      const ex = EXERCISES[e.exId];
+      if (!ex || ex.mode !== 'reps') continue;
+      for (const t of e.sets) {
+        if (!t.done || !(t.weight > 0) || !(t.reps > 0)) continue;
+        const v = e1rm(t.weight, t.reps, t.rpe) || t.weight * (1 + t.reps / 30);
+        if (v > (best[e.exId] || 0)) best[e.exId] = v;
+      }
+    }
+  }
+  return best;
+}
+function creatureInputs(asOf) {
+  const W = CREATURE_WINDOW_DAYS;
+  const from = [dadd(asOf, -(W - 1)), CREATURE_HATCH].sort()[1];
+  const span = Math.max(7, daysApart(asOf, from) + 1);   // under a week of history is still judged as a week
+  const now = creatureBests(dadd(asOf, -(W - 1)), asOf), before = creatureBests(dadd(asOf, -(2 * W - 1)), dadd(asOf, -W));
+  const lifts = { up: 0, flat: 0, down: 0 };
+  for (const id in now) {
+    if (!before[id]) continue;
+    const r = now[id] / before[id];
+    lifts[r > 1.01 ? 'up' : r < 0.99 ? 'down' : 'flat']++;
+  }
+  const raw = setsByMuscle(Object.values(ST.sessions), from, asOf), sets = {};
+  for (const m of PHYS_PRIORITY) sets[m] = (raw[m] || 0) / (span / 7);
+  let cardioMins = 0;
+  for (let d = from; d <= asOf; d = dadd(d, 1)) { const c = cardioFor(d); if (c && c.min > 0) cardioMins += c.min; }
+  const cardioTarget = physZ2Target(asOf) * span / 7;
+  let planned = 0, done = 0;
+  for (const wk of planWeeks()) for (const d of wk.days) {
+    if (d.date < from || d.date > asOf || d.optional || (d.kind !== 'lift' && d.kind !== 'cardio')) continue;
+    const did = d.kind === 'lift' ? !!(ST.sessions[d.date] && ST.sessions[d.date].status === 'done') : !!cardioFor(d.date);
+    if (d.date === asOf && !did) continue;   // today is not over
+    planned++;
+  }
+  for (let d = from; d <= asOf; d = dadd(d, 1)) if ((ST.sessions[d] && ST.sessions[d].status === 'done') || cardioFor(d)) done++;
+  return { lifts, sets, cardioMins, cardioTarget, planned, done: Math.min(done, planned) };
+}
+function creature() {
+  if (_creatureCache) return _creatureCache;
+  const t = today();
+  const hist = creatureXp(creatureDays(t));
+  const lv = creatureLevel(hist.xp);
+  const stage = creatureStage(lv.level);
+  const inputs = creatureInputs(t);
+  const stats = creatureStats(inputs);
+  const reached10 = lv.level >= 10 ? creatureReachedOn(hist.events, 10) : null;
+  const branch = reached10 ? creatureBranch(creatureStats(creatureInputs(reached10))) : null;
+  const recent = hist.events.filter(e => e.date > dadd(t, -CREATURE_WINDOW_DAYS)).reduce((a, e) => a + e.xp, 0);
+  _creatureCache = {
+    name: creatureName(), xp: hist.xp, events: hist.events, lv, stage, next: creatureNextStage(lv.level),
+    stats, inputs, branch, leaning: creatureBranch(stats), mood: creatureMood(hist.lastTrained, t),
+    lastTrained: hist.lastTrained, recent, weeksTo: creatureWeeksTo(lv.level, hist.xp, recent),
+  };
+  return _creatureCache;
+}
+/* XP earned on one date, and the level it took the creature from → to. */
+function creatureGainOn(date) {
+  const c = creature();
+  const ev = c.events.find(e => e.date === date);
+  if (!ev) return null;
+  return { ev, from: creatureLevel(ev.total - ev.xp), to: creatureLevel(ev.total) };
+}
+
+/* ---------- drawing ----------
+   An original creature: a stone sprite with an ember for a heart. Every
+   dimension is a stat, so it looks like the last four weeks:
+     size → overall build · strength → shoulder boulders and arms
+     engine → how brightly the ember burns · discipline → how bright the eyes are, and posture
+   Stage adds parts (legs at Juvenile, a form at Evolved, an aura at Adult,
+   a crown and orbiting stones at Final form). */
+function creatureSVG(o) {
+  const uid = 'cr' + Math.random().toString(36).slice(2, 8);
+  const st = o.stats || {};
+  const v = (x, dflt) => x == null ? dflt : x / 100;
+  const S = v(st.strength, 0.35), Z = v(st.size, 0.35), E = v(st.engine, 0.35), D = v(st.discipline, 0.5);
+  const sil = !!o.silhouette;
+  const stage = o.stage || 'hatchling', form = o.branch || 'hybrid';
+  const rank = { egg: -1, hatchling: 0, juvenile: 1, evolved: 2, adult: 3, final: 4 }[stage] ?? 0;
+  const stone = sil ? 'var(--surface-2)' : `url(#${uid}s)`, line = sil ? 'var(--border)' : '#2a313c';
+  const glow = 0.3 + 0.7 * E, eyeA = sil ? 0 : 0.45 + 0.55 * D;
+  const k = (0.92 + 0.16 * Z) * (rank >= 3 ? 1.08 : 1);
+  const sh = 7 + 9 * S;   // shoulder boulder radius
+  const lean = form === 'strider' && rank >= 2 ? -7 : 0;
+  const slump = (1 - D) * 6;   // poor attendance → a little hunched
+  let p = '';
+  const defs = sil ? '' : `<defs>
+    <linearGradient id="${uid}s" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#9aa6b6"/><stop offset="1" stop-color="#4d5765"/></linearGradient>
+    <radialGradient id="${uid}e"><stop offset="0" stop-color="#fff3c4"/><stop offset=".45" stop-color="#ffb347"/><stop offset="1" stop-color="#ff6a1f" stop-opacity="0"/></radialGradient>
+    <radialGradient id="${uid}a"><stop offset=".55" stop-color="#ff8a3d" stop-opacity="0"/><stop offset=".8" stop-color="#ff8a3d" stop-opacity="${(0.18 + 0.3 * E).toFixed(2)}"/><stop offset="1" stop-color="#ff8a3d" stop-opacity="0"/></radialGradient>
+  </defs>`;
+  const ember = (x, y, r) => sil ? '' : `<circle cx="${x}" cy="${y}" r="${(r * 2.2).toFixed(1)}" fill="url(#${uid}e)" opacity="${glow.toFixed(2)}"/><circle cx="${x}" cy="${y}" r="${r}" fill="#ffd36b" opacity="${(0.55 + 0.45 * E).toFixed(2)}"/>`;
+  const eyes = (y, gap) => {
+    if (sil) return '';
+    const lx = 100 - gap, rx = 100 + gap;
+    if (o.mood === 'asleep') return `<path d="M${lx - 5} ${y} q5 4 10 0 M${rx - 5} ${y} q5 4 10 0" stroke="#1c2129" stroke-width="2.4" fill="none" stroke-linecap="round"/>
+      <text x="${rx + 16}" y="${y - 14}" fill="var(--text-2)" font-size="13" font-weight="700">z</text><text x="${rx + 26}" y="${y - 26}" fill="var(--text-2)" font-size="10" font-weight="700">z</text>`;
+    const ry = o.mood === 'relaxed' ? 2 : 4.5;
+    return `<ellipse cx="${lx}" cy="${y}" rx="4.5" ry="${ry}" fill="#1c2129"/><ellipse cx="${rx}" cy="${y}" rx="4.5" ry="${ry}" fill="#1c2129"/>
+      <ellipse cx="${lx}" cy="${y}" rx="2.6" ry="${Math.min(ry, 2.6)}" fill="#ffd36b" opacity="${eyeA.toFixed(2)}"/><ellipse cx="${rx}" cy="${y}" rx="2.6" ry="${Math.min(ry, 2.6)}" fill="#ffd36b" opacity="${eyeA.toFixed(2)}"/>`;
+  };
+  const cracks = (cx, cy, h) => `<path d="M${cx - 12} ${cy - h * .5} l6 8 -4 7 M${cx + 14} ${cy + h * .1} l-5 6 3 6" stroke="${rank >= 3 && !sil ? '#ffb347' : line}" stroke-opacity="${rank >= 3 && !sil ? (0.4 + 0.5 * E).toFixed(2) : 1}" stroke-width="1.6" fill="none" stroke-linecap="round"/>`;
+
+  if (stage === 'egg') {
+    p = `<ellipse cx="100" cy="134" rx="40" ry="50" fill="${sil ? 'var(--surface-2)' : '#d9d2c3'}" stroke="${line}" stroke-width="2"/>
+      <path d="M80 112 l8 9 -5 8 9 7" stroke="${line}" stroke-width="2" fill="none" stroke-linecap="round"/>
+      ${sil ? '' : `<circle cx="100" cy="140" r="22" fill="url(#${uid}e)" opacity=".35"/>`}`;
+  } else if (stage === 'hatchling') {
+    p = `<ellipse cx="100" cy="132" rx="30" ry="27" fill="${stone}" stroke="${line}" stroke-width="2"/>
+      ${ember(100, 110, 3)}${eyes(128, 11)}
+      <path d="M58 152 l9 -10 8 9 9 -11 8 10 8 -10 8 11 8 -9 9 10 9 -9 v10 q-4 34 -42 34 q-38 0 -42 -34 z" fill="${sil ? 'var(--surface-2)' : '#d9d2c3'}" stroke="${line}" stroke-width="2" stroke-linejoin="round"/>`;
+  } else {
+    // form geometry
+    const g = rank === 1 ? { rx: 33, ry: 38, cy: 134, leg: 18, legW: 12, arm: 0.8 }
+      : form === 'titan' ? { rx: 46, ry: 40, cy: 130, leg: 16, legW: 17, arm: 1.35 }
+      : form === 'strider' ? { rx: 28, ry: 46, cy: 120, leg: 30, legW: 11, arm: 0.75 }
+      : { rx: 37, ry: 42, cy: 126, leg: 22, legW: 13, arm: 1.05 };
+    const top = g.cy - g.ry, footY = 186;
+    const legTop = footY - g.leg - 4;
+    if (rank >= 3 && !sil) p += `<circle cx="100" cy="${g.cy}" r="${g.ry + 34}" fill="url(#${uid}a)"/>`;
+    if (form === 'strider' && rank >= 2 && !sil) {
+      for (let i = 0; i < 3; i++) {
+        const y = g.cy - 14 + i * 14, len = 26 + 22 * E - i * 6;
+        p += `<path d="M${100 - g.rx + 4} ${y} q${-len / 2} -6 ${-len} 2 q${len / 2} 3 ${len} 6 z" fill="#ff8a3d" opacity="${(0.25 + 0.45 * E - i * 0.08).toFixed(2)}"/>`;
+      }
+    }
+    // legs
+    p += `<rect x="${100 - 8 - g.legW}" y="${legTop}" width="${g.legW}" height="${g.leg + 4}" rx="${g.legW / 2}" fill="${stone}" stroke="${line}" stroke-width="2"/>
+      <rect x="${108}" y="${legTop}" width="${g.legW}" height="${g.leg + 4}" rx="${g.legW / 2}" fill="${stone}" stroke="${line}" stroke-width="2"/>`;
+    // arms
+    const ar = sh * g.arm, ay = g.cy + 4;
+    p += `<ellipse cx="${100 - g.rx - ar * 0.45}" cy="${ay}" rx="${(ar * 0.75).toFixed(1)}" ry="${(ar * 1.35).toFixed(1)}" fill="${stone}" stroke="${line}" stroke-width="2"/>
+      <ellipse cx="${100 + g.rx + ar * 0.45}" cy="${ay}" rx="${(ar * 0.75).toFixed(1)}" ry="${(ar * 1.35).toFixed(1)}" fill="${stone}" stroke="${line}" stroke-width="2"/>`;
+    // body
+    p += `<ellipse cx="100" cy="${g.cy}" rx="${g.rx}" ry="${g.ry}" fill="${stone}" stroke="${line}" stroke-width="2"/>${cracks(100, g.cy, g.ry)}`;
+    // shoulder boulders (evolved+)
+    if (rank >= 2) {
+      const br = sh * (form === 'titan' ? 1.25 : form === 'strider' ? 0.7 : 0.95);
+      p += `<circle cx="${100 - g.rx + br * 0.4}" cy="${top + g.ry * 0.45}" r="${br.toFixed(1)}" fill="${stone}" stroke="${line}" stroke-width="2"/>
+        <circle cx="${100 + g.rx - br * 0.4}" cy="${top + g.ry * 0.45}" r="${br.toFixed(1)}" fill="${stone}" stroke="${line}" stroke-width="2"/>`;
+    }
+    if (form === 'titan' && rank >= 2) p += `<path d="M84 ${g.cy + 14} h32 l-5 14 h-22 z" fill="${sil ? 'var(--surface-2)' : '#5c6675'}" stroke="${line}" stroke-width="2" stroke-linejoin="round"/>`;
+    if (rank >= 4) {
+      const fl = sil ? 'var(--surface-2)' : '#ffb347';
+      p += `<path d="M80 ${top + 6} q2 -18 8 -24 q0 12 6 16 q2 -16 6 -24 q4 8 6 24 q6 -4 6 -16 q6 6 8 24 z" fill="${fl}" opacity="${sil ? 1 : (0.6 + 0.4 * E).toFixed(2)}" stroke="${sil ? line : 'none'}"/>`;
+      // three stones: either side at chest height, one off the right shoulder — never on the head
+      for (const [x, y] of [[100 - g.rx - 26, g.cy - 4], [100 + g.rx + 26, g.cy + 6], [100 + g.rx + 12, top - 6]]) {
+        p += `<rect x="${(x - 5).toFixed(1)}" y="${(y - 5).toFixed(1)}" width="10" height="10" rx="2" transform="rotate(45 ${x.toFixed(1)} ${y.toFixed(1)})" fill="${sil ? 'var(--surface-2)' : '#7c8796'}" stroke="${sil ? line : '#ffb347'}" stroke-width="1.5"/>`;
+      }
+    }
+    if (form === 'hybrid' && rank >= 2) {
+      const cf = sil ? 'var(--surface-2)' : '#6ee7d8';
+      p += `<path d="M92 ${top + 4} l4 -18 5 18 z M100 ${top + 2} l6 -24 6 24 z M108 ${top + 5} l5 -15 4 15 z" fill="${cf}" fill-opacity="${sil ? 1 : 0.85}" stroke="${line}" stroke-width="1.6" stroke-linejoin="round"/>`;
+    }
+    p += ember(100, g.cy + (form === 'titan' && rank >= 2 ? 2 : 8), rank >= 2 ? 6 : 4.5);
+    p += eyes(top + g.ry * 0.42, form === 'strider' && rank >= 2 ? 9 : 12);
+  }
+  const anim = sil ? '' : o.mood === 'energetic' ? ' cr-bounce' : stage === 'egg' ? ' cr-wobble' : '';
+  const ground = `<ellipse cx="100" cy="188" rx="${stage === 'egg' || stage === 'hatchling' ? 40 : 52}" ry="6" fill="#000" opacity=".28"/>`;
+  return `<svg class="cr-svg" viewBox="0 0 200 200" width="${o.size || 160}" height="${o.size || 160}" role="img" aria-label="${esc(o.label || 'Your creature')}">${defs}${ground}
+    <g class="cr-body${anim}" transform="translate(100 186) scale(${k.toFixed(3)}) rotate(${lean}) translate(-100 -186) translate(0 ${slump.toFixed(1)})">${p}</g></svg>`;
+}
+function creatureLook(c) {
+  const stage = c.mood === 'egg' ? 'egg' : c.stage.id;
+  return { stage, branch: c.branch || 'hybrid', stats: c.stats, mood: c.mood };
+}
+const CREATURE_MOOD = {
+  egg: 'Still an egg — your first session hatches it.',
+  energetic: 'Full of energy.',
+  relaxed: 'Taking it easy — it has been a few days.',
+  asleep: 'Asleep. Your next session wakes it up, with a comeback bonus.',
+};
+function xpBar(c) {
+  const pct = c.lv.need ? Math.round(100 * c.lv.into / c.lv.need) : 100;
+  return `<div class="xpbar" role="progressbar" aria-valuemin="0" aria-valuemax="${c.lv.need}" aria-valuenow="${c.lv.into}" aria-label="XP to the next level"><i style="width:${pct}%"></i></div>`;
+}
+
+/* Today */
+function creatureCard() {
+  const c = creature();
+  const sub = c.mood === 'egg'
+    ? 'Your first session hatches it. Every lift, run and mobility session after that feeds it.'
+    : c.next ? `${c.lv.need - c.lv.into} XP to level ${c.lv.level + 1} · ${c.next.from === 10 ? 'evolves' : 'grows'} at level ${c.next.from}` : `${c.lv.need - c.lv.into} XP to level ${c.lv.level + 1}`;
+  return `<div class="card creature-card" role="button" tabindex="0" onclick="go('creature')" aria-label="Open ${esc(c.name)}">
+    <div class="cr-mini">${creatureSVG(Object.assign(creatureLook(c), { size: 84, label: c.name }))}</div>
+    <div class="cr-meta"><div class="card-kicker">${esc(c.name)} · ${c.mood === 'egg' ? 'Egg' : `Level ${c.lv.level} ${esc(c.branch ? CREATURE_BRANCHES[c.branch].name : c.stage.name)}`}</div>
+      ${c.mood === 'egg' ? '' : xpBar(c)}<div class="card-sub dim small">${esc(sub)}</div></div></div>`;
+}
+
+/* The creature's own screen */
+const CREATURE_STAT_COPY = {
+  strength: ['Strength', 'Best estimated 1RM against the four weeks before. Holding counts half — fair, on a cut.', 'Shoulders and arms'],
+  size: ['Size', 'Weekly sets against each muscle\'s minimum. Going past it adds nothing.', 'Overall build'],
+  engine: ['Engine', 'Against this block\'s cardio target.', 'How bright the ember burns'],
+  discipline: ['Discipline', 'Planned lift and cardio days done. Optional days never count.', 'Eyes and posture'],
+};
+function creatureStatDetail(k, c) {
+  const i = c.inputs;
+  if (k === 'strength') { const n = i.lifts.up + i.lifts.flat + i.lifts.down; return n ? `${i.lifts.up} up · ${i.lifts.flat} holding · ${i.lifts.down} down, of ${n} lifts` : 'Needs four weeks of a lift to compare against'; }
+  if (k === 'size') return PHYS_PRIORITY.map(m => `${m} ${Math.round(i.sets[m] || 0)}/${PHYS_TARGETS[m][0]}`).join(' · ');
+  if (k === 'engine') return `${i.cardioMins} of ${Math.round(i.cardioTarget)} min`;
+  return `${i.done} of ${i.planned} days`;
+}
+function vCreature() {
+  const c = creature();
+  const look = creatureLook(c);
+  const stats = ['strength', 'size', 'engine', 'discipline'].map(k => {
+    const val = c.stats[k], [name, how, shows] = CREATURE_STAT_COPY[k];
+    return `<div class="cr-stat"><div class="cr-stat-h"><b>${name}</b><span>${val == null ? '—' : val}</span></div>
+      <div class="xpbar thin"><i style="width:${val || 0}%"></i></div>
+      <div class="dim small">${esc(creatureStatDetail(k, c))}. ${esc(how)} <span class="cr-shows">Shapes: ${esc(shows.toLowerCase())}.</span></div></div>`;
+  }).join('');
+  const path = CREATURE_STAGES.map(s => {
+    const got = c.mood !== 'egg' && c.lv.level >= s.from;
+    const br = s.from >= 10 ? (c.branch || c.leaning) : null;
+    return `<div class="cr-step ${got ? 'got' : ''}">${creatureSVG({ stage: s.id, branch: br, stats: got ? c.stats : null, mood: 'relaxed', silhouette: !got, size: 56, label: s.name + (got ? '' : ', locked') })}
+      <div class="cr-step-l">${esc(s.from >= 10 && got && c.branch ? CREATURE_BRANCHES[c.branch].name : s.name)}</div><div class="dim small">Lv ${s.from}</div></div>`;
+  }).join('');
+  const branchCard = c.branch
+    ? `<div class="card"><div class="card-kicker">Its form · ${esc(CREATURE_BRANCHES[c.branch].name)}</div><div class="card-sub">${esc(CREATURE_BRANCHES[c.branch].line)} Decided on ${fmtDate(creatureReachedOn(c.events, 10))}, the day it reached level 10 — it keeps this form for good.</div></div>`
+    : `<div class="card"><div class="card-kicker">At level 10 it evolves · leaning ${esc(CREATURE_BRANCHES[c.leaning].name)}</div>
+      <div class="card-sub">Whatever your stats say on the day it reaches level 10 decides its form, for good:</div>
+      ${Object.entries(CREATURE_BRANCHES).map(([id, b]) => `<div class="cr-branch ${id === c.leaning ? 'on' : ''}"><b>${esc(b.name)}</b> — ${esc(b.line)}</div>`).join('')}
+      <div class="dim small" style="margin-top:8px">Discipline does not pick a direction — it is how it gets anywhere at all.</div></div>`;
+  const X = CREATURE_XP;
+  const earn = [
+    ['Lift finished', X.lift], [`Short lift (under ${Math.round(X.shortShare * 100)}% of sets)`, X.liftShort], ['Each PR', `${X.pr} · up to ${X.prCap} a session`],
+    ['Cardio', X.cardio], ['…with heart rate logged', '+' + X.cardioHr], ['Mobility session', X.mobility], ['Hip & back reset', X.reset], ['Morning check-in', X.checkin],
+    [`First session after ${X.revivalGap}+ days off`, '+' + X.revival],
+  ].map(([a, b]) => `<div class="prb-row"><span class="prb-name">${esc(a)}</span><span class="prb-val">${esc(String(b))}</span></div>`).join('');
+  const recent = c.events.slice(-8).reverse().map(e => `<div class="prb-row"><span class="prb-name">${fmtDate(e.date)}</span><span class="prb-val">+${e.xp}</span><span class="prb-sub">${esc(e.parts.map(p => p[0]).join(' · '))}</span></div>`).join('');
+  const pace = c.next && c.weeksTo ? ` At your last four weeks' pace, ${c.next.from === 10 ? 'it evolves' : `it reaches ${c.next.name.toLowerCase()}`} in about ${c.weeksTo} week${c.weeksTo === 1 ? '' : 's'}.` : '';
+  return `<header class="top slim"><button class="backbtn" aria-label="Back to Today" onclick="go('home')">‹</button><h1 class="phase">${esc(c.name)}</h1>
+      <button class="mini" style="margin-left:auto" onclick="openRenameCreature()">Rename</button></header>
+    <main>
+      <div class="card cr-hero">${creatureSVG(Object.assign({}, look, { size: 200, label: `${c.name}, ${c.mood === 'egg' ? 'an egg' : `level ${c.lv.level}`}` }))}
+        <div class="card-title">${c.mood === 'egg' ? 'Egg' : `Level ${c.lv.level} · ${esc(c.branch ? CREATURE_BRANCHES[c.branch].name : c.stage.name)}`}</div>
+        <div class="card-sub dim">${esc(CREATURE_MOOD[c.mood])}</div>
+        ${c.mood === 'egg' ? '' : `${xpBar(c)}<div class="dim small" style="margin-top:6px">${c.lv.into} / ${c.lv.need} XP to level ${c.lv.level + 1} · ${c.xp.toLocaleString()} XP all time.${esc(pace)}</div>`}</div>
+      <div class="section-label">Stats · last four weeks</div>
+      <div class="card">${stats}<div class="dim small" style="margin-top:4px">Stats change its look and can fade. Its level and stage never go backwards.</div></div>
+      ${branchCard}
+      <div class="section-label">Evolution</div>
+      <div class="card"><div class="cr-path">${path}</div></div>
+      <div class="section-label">How it earns XP</div>
+      <div class="card">${earn}<div class="dim small" style="margin-top:8px">Points are for turning up, never for volume — a session is worth the same however many sets it had. Nothing ever takes XP away.</div></div>
+      ${recent ? `<div class="section-label">Recent XP</div><div class="card">${recent}</div>` : ''}
+    </main>${navBar()}`;
+}
+window.openRenameCreature = function () {
+  const m = $('#modal');
+  m.innerHTML = `<div class="sheet"><h2>Name your creature</h2>
+    <input type="text" id="crname" maxlength="20" value="${esc(creatureName())}" style="width:100%;font:inherit;padding:12px;border-radius:12px;border:1px solid var(--border-i);background:var(--surface-2);color:var(--text)">
+    <button class="btn primary big" onclick="saveCreatureName()">Save</button>
+    <button class="linkbtn" onclick="closeModal()">Cancel</button></div>`;
+  m.classList.add('open');
+  setTimeout(() => { const i = $('#crname'); if (i) { i.focus(); i.select(); } }, 50);
+};
+window.saveCreatureName = function () {
+  ST.settings.creatureName = $('#crname').value.trim().slice(0, 20);
+  save(); closeModal(); render();
+};
+
+/* Session summary: what this session fed it. */
+function creatureSummaryCard(date) {
+  const g = creatureGainOn(date);
+  if (!g) return '';
+  const c = creature();
+  const up = g.to.level > g.from.level;
+  const evolved = up && creatureStage(g.to.level).id !== creatureStage(g.from.level).id;
+  const head = evolved ? `🔥 ${esc(c.name)} evolved — ${esc(g.to.level >= 10 && c.branch ? CREATURE_BRANCHES[c.branch].name : creatureStage(g.to.level).name)}!`
+    : up ? `⬆️ ${esc(c.name)} reached level ${g.to.level}` : `+${g.ev.xp} XP for ${esc(c.name)}`;
+  return `<div class="card creature-card ${up ? 'gold' : ''}" role="button" tabindex="0" onclick="go('creature')">
+    <div class="cr-mini">${creatureSVG(Object.assign(creatureLook(c), { size: 84, label: c.name }))}</div>
+    <div class="cr-meta"><div class="card-kicker">${head}</div>${xpBar(c)}
+      <div class="card-sub dim small">${esc(g.ev.parts.map(p => `${p[0]} +${p[1]}`).join(' · '))}</div></div></div>`;
+}
+/* A toast for XP earned outside a lift session (cardio, check-in, reset). */
+function creatureToastAfter(before) {
+  const c = creature();
+  const gain = c.xp - before.xp;
+  if (gain <= 0) return;
+  if (c.lv.level > before.lv.level) {
+    const evolved = c.stage.id !== before.stage.id;
+    toast(evolved ? `🔥 ${c.name} evolved — ${c.branch ? CREATURE_BRANCHES[c.branch].name : c.stage.name}!` : `⬆️ +${gain} XP · ${c.name} reached level ${c.lv.level}`, 3500);
+  } else toast(`+${gain} XP for ${c.name}`);
+}
+
 function vHomePhys() {
   const t = today();
   const day = dayFor(t);
@@ -5159,7 +5494,7 @@ function vHomePhys() {
   return `<header class="top">
       <div class="top-date">${esc(dateLine)}</div>
       <h1 class="phase">${esc(head ? head.title + ' — ' + head.sub : t < PHYS_START ? 'New programme starts ' + fmtDate(PHYS_START) : phaseLabel(t))}</h1></header>
-    <main>${ciCard}${lead}${safe(() => fuelCard(t))}${safe(physBlockCard)}${safe(recoveryCard)}${safe(ladderCards)}${safe(rescueCard)}${safe(resetCard)}${safe(() => weekCard(t))}${safe(reminderCard)}${streakHeatmap()}${upNext(t)}${backupCard}
+    <main>${ciCard}${lead}${safe(creatureCard)}${safe(() => fuelCard(t))}${safe(physBlockCard)}${safe(recoveryCard)}${safe(ladderCards)}${safe(rescueCard)}${safe(resetCard)}${safe(() => weekCard(t))}${safe(reminderCard)}${streakHeatmap()}${upNext(t)}${backupCard}
       <button class="linkbtn" onclick="showWhy()">How this plan works</button>
       <button class="linkbtn" onclick="go('programme')">The blocks ahead</button>${soreSpotBtn()}</main>${navBar()}${installBanner()}`;
 }

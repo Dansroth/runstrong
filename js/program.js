@@ -4407,6 +4407,168 @@ One easy run (Thursday) and one short hard one (Sunday intervals), building from
 **The cut**
 Slow is the only version that works alongside building: a small deficit, and protein around 150–170 g a day (about 2 g per kg). That is the range that best protected muscle in a deficit when the studies were pooled (Refalo, Trexler & Helms). After a bad night, eat at maintenance rather than stacking a deficit on top of no sleep. This is general guidance, not medical advice.`;
 
+/* =====================================================================
+   THE CREATURE (v82) — XP, levels and something for them to build
+   =====================================================================
+   Dan, 29 Nov 2026: "I want XP and levels but I want it to contribute to
+   something" — and picked a character that evolves. So XP is never a score
+   on its own: it grows a creature (Ember, renamable) whose STAGE comes from
+   lifetime XP and whose LOOK comes from four stats over the last 28 days.
+
+   Rules this rests on, and why:
+   • XP is earned for showing up, not for volume. A finished lift is worth
+     the same however many tonnes it moved, so the only way to farm it is to
+     train on the days the plan says. PR XP is capped per session (prCap) for
+     the same reason: a session should never be steered towards PRs for points.
+   • A short session (under 60% of its sets) still earns half. Something beats
+     nothing, and the all-or-nothing skip is the habit this is meant to break.
+   • Nothing ever takes XP away. The stage never goes backwards. Only the
+     stats — which describe the last four weeks, not a lifetime — can fade,
+     and a week off only puts the creature to sleep. Coming back pays a
+     revival bonus instead of a penalty.
+   • The stats are plain measures the rest of the app already uses (best
+     estimated 1RM, weekly sets against PHYS_TARGETS, cardio minutes against
+     PHYS_Z2_TARGET, planned days done), so every number on the creature
+     screen can be checked somewhere else in the app.
+   Pure: the app builds the day list and stat inputs from ST and passes
+   them in. Tested in tools/test-creature.js. */
+const CREATURE_HATCH = '2026-11-29';   // the first run back (PHYS_BRIDGE) — it hatches with the new programme
+const CREATURE_XP = {
+  lift: 100, liftShort: 50, shortShare: 0.6,
+  cardio: 60, cardioHr: 20,
+  mobility: 30, reset: 10, checkin: 5,
+  pr: 25, prCap: 4,
+  revival: 50, revivalGap: 7,
+};
+const CREATURE_LEVEL_BASE = 500, CREATURE_LEVEL_GROWTH = 1.15, CREATURE_MAX_LEVEL = 60;
+const CREATURE_STAGES = [
+  { id: 'hatchling', from: 1, name: 'Hatchling' },
+  { id: 'juvenile', from: 5, name: 'Juvenile' },
+  { id: 'evolved', from: 10, name: 'Evolved' },
+  { id: 'adult', from: 15, name: 'Adult' },
+  { id: 'final', from: 20, name: 'Final form' },
+];
+const CREATURE_BRANCHES = {
+  titan: { name: 'Titan', line: 'Heavy and armoured — strength and size lead.' },
+  strider: { name: 'Strider', line: 'Lean and fast, with an ember trail — the engine leads.' },
+  hybrid: { name: 'Hybrid', line: 'Balanced, with a crystal crest — the rarest form. Every stat within 15 points.' },
+};
+const CREATURE_HYBRID_SPREAD = 15;
+const CREATURE_WINDOW_DAYS = 28;
+
+/* XP to go from `level` to the next one, rounded to 5 so the numbers read cleanly. */
+function creatureLevelCost(level) {
+  return Math.round(CREATURE_LEVEL_BASE * Math.pow(CREATURE_LEVEL_GROWTH, level - 1) / 5) * 5;
+}
+/* Lifetime XP needed to REACH a level (level 1 = 0). */
+function creatureXpFor(level) {
+  let t = 0;
+  for (let l = 1; l < level; l++) t += creatureLevelCost(l);
+  return t;
+}
+function creatureLevel(xp) {
+  let level = 1, left = Math.max(0, xp || 0);
+  while (level < CREATURE_MAX_LEVEL && left >= creatureLevelCost(level)) { left -= creatureLevelCost(level); level++; }
+  const need = level < CREATURE_MAX_LEVEL ? creatureLevelCost(level) : 0;
+  return { level, into: left, need, total: Math.max(0, xp || 0) };
+}
+function creatureStage(level) {
+  let st = CREATURE_STAGES[0];
+  for (const s of CREATURE_STAGES) if (level >= s.from) st = s;
+  return st;
+}
+function creatureNextStage(level) { return CREATURE_STAGES.find(s => s.from > level) || null; }
+
+/* XP for one day. `day` = { date, lift?: { done, planned, prs }, cardio?: { hr },
+   mobility?, reset?, checkin? }. Returns the parts so the screen can say
+   exactly where every point came from. */
+function creatureDayXp(day) {
+  const X = CREATURE_XP, parts = [];
+  if (day.lift) {
+    const share = day.lift.planned > 0 ? day.lift.done / day.lift.planned : 1;
+    parts.push(share < X.shortShare ? ['Short lift', X.liftShort] : ['Lift', X.lift]);
+    const prs = Math.min(X.prCap, day.lift.prs || 0);
+    if (prs) parts.push([prs === 1 ? 'PR' : prs + ' PRs', prs * X.pr]);
+  }
+  if (day.cardio) {
+    parts.push(['Cardio', X.cardio]);
+    if (day.cardio.hr) parts.push(['Heart rate logged', X.cardioHr]);
+  }
+  if (day.mobility) parts.push(['Mobility', X.mobility]);
+  else if (day.reset) parts.push(['Hip & back reset', X.reset]);
+  if (day.checkin) parts.push(['Check-in', X.checkin]);
+  return parts;
+}
+/* A "training" day for mood and revival: a lift, cardio or the mobility
+   session. A check-in or the two-minute reset alone does not wake it up. */
+function creatureTrained(day) { return !!(day.lift || day.cardio || day.mobility); }
+
+/* The whole history: days sorted ascending. Revival: the first training day
+   after more than revivalGap days without one (and only once there was one
+   before it — the very first session is not a comeback). */
+function creatureXp(days) {
+  const sorted = (days || []).slice().sort((a, b) => a.date < b.date ? -1 : a.date > b.date ? 1 : 0);
+  const events = [];
+  let xp = 0, lastTrained = null;
+  for (const d of sorted) {
+    const parts = creatureDayXp(d);
+    if (creatureTrained(d)) {
+      if (lastTrained && daysApart(d.date, lastTrained) > CREATURE_XP.revivalGap) parts.push(['Comeback', CREATURE_XP.revival]);
+      lastTrained = d.date;
+    }
+    const gain = parts.reduce((a, p) => a + p[1], 0);
+    if (!gain) continue;
+    xp += gain;
+    events.push({ date: d.date, xp: gain, total: xp, parts });
+  }
+  return { xp, events, lastTrained };
+}
+/* The date lifetime XP first reached `level`, or null. */
+function creatureReachedOn(events, level) {
+  const need = creatureXpFor(level);
+  const e = (events || []).find(ev => ev.total >= need);
+  return e ? e.date : null;
+}
+
+/* Four stats, 0–100, or null when there is nothing to measure yet.
+   in = {
+     lifts: { up, flat, down },          // exercises' best e1RM, last 28 days vs the 28 before
+     sets: { muscle: weekly average },   // PHYS_PRIORITY muscles
+     cardioMins, cardioTarget,           // over the window, and the target for it
+     done, planned,                      // planned lift + cardio days done
+   } */
+function creatureStats(inp) {
+  const pct = v => Math.max(0, Math.min(100, Math.round(v * 100)));
+  const L = inp.lifts || {}, n = (L.up || 0) + (L.flat || 0) + (L.down || 0);
+  const strength = n ? pct(((L.up || 0) + 0.5 * (L.flat || 0)) / n) : null;
+  const sets = inp.sets || {};
+  const anySets = PHYS_PRIORITY.some(m => sets[m] > 0);
+  const size = anySets ? pct(PHYS_PRIORITY.reduce((a, m) => a + Math.min(1, (sets[m] || 0) / PHYS_TARGETS[m][0]), 0) / PHYS_PRIORITY.length) : null;
+  const engine = inp.cardioTarget > 0 && (inp.cardioMins > 0 || inp.planned > 0) ? pct(Math.min(1, (inp.cardioMins || 0) / inp.cardioTarget)) : null;
+  const discipline = inp.planned > 0 ? pct(Math.min(1, (inp.done || 0) / inp.planned)) : null;
+  return { strength, size, engine, discipline };
+}
+/* Which way it evolves at level 10. Discipline is left out: it is how the
+   creature gets anywhere at all, not a direction. */
+function creatureBranch(stats) {
+  const s = (stats && stats.strength) || 0, z = (stats && stats.size) || 0, e = (stats && stats.engine) || 0;
+  if (Math.max(s, z, e) - Math.min(s, z, e) <= CREATURE_HYBRID_SPREAD) return 'hybrid';
+  return Math.max(s, z) >= e ? 'titan' : 'strider';
+}
+function creatureMood(lastTrained, todayISO) {
+  if (!lastTrained) return 'egg';
+  const d = daysApart(todayISO, lastTrained);
+  return d <= 3 ? 'energetic' : d <= 7 ? 'relaxed' : 'asleep';
+}
+/* Weeks to the next stage at the recent pace (XP in the last 28 days). */
+function creatureWeeksTo(level, xp, recentXp) {
+  const next = creatureNextStage(level);
+  if (!next) return null;
+  const left = creatureXpFor(next.from) - xp;
+  const perWeek = (recentXp || 0) / (CREATURE_WINDOW_DAYS / 7);
+  return perWeek > 0 ? Math.max(1, Math.ceil(left / perWeek)) : null;
+}
+
 /* Node test hook — `module` is undefined in the browser, so this is a no-op there
    and program.js stays a plain classic script. See tools/test-progression.js. */
 if (typeof module !== 'undefined' && module.exports) {
@@ -4435,6 +4597,8 @@ if (typeof module !== 'undefined' && module.exports) {
     physRunTestWeek, cooperVO2, physRisk, physInj, physAllowed, physBlockedBy, physTouches, physRange, physSlotOptions, physWhere, physPhaseLabel, isPhysTpl, materializePhys, physEstMins,
     physInc, physStepUp, physStepDown, physPrescription, PHYS_FLOOR, PHYS_LAYOFF_DAYS, physLayoff, physWasBlocked, physGuidance, physRecoverySignal, physLadder, physUnlocks, physRoutine, physZ2Target, physCardioDay, physCardioMins,
     buildPhysique, buildLegacyProgram,
+    CREATURE_HATCH, CREATURE_XP, CREATURE_LEVEL_BASE, CREATURE_LEVEL_GROWTH, CREATURE_MAX_LEVEL, CREATURE_STAGES, CREATURE_BRANCHES, CREATURE_HYBRID_SPREAD, CREATURE_WINDOW_DAYS,
+    creatureLevelCost, creatureXpFor, creatureLevel, creatureStage, creatureNextStage, creatureDayXp, creatureTrained, creatureXp, creatureReachedOn, creatureStats, creatureBranch, creatureMood, creatureWeeksTo,
     CARDIO_HR, CARDIO_MAX_MINS, CARDIO_WARMUP_MINS, CARDIO_COOLDOWN_MINS, CARDIO_EASY, SUNDAY_MACHINES, SUNDAY_PLAN, OUTPUT_STEP, sundayEntry, machineMins, hiitTarget, fmtDur, cardioPlan, hiitMins, hiitHardMins,
   };
 }
